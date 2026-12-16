@@ -84,10 +84,21 @@ def _normalize_patches(patches: torch.Tensor, image_processor: Any) -> torch.Ten
     return result.reshape(-1, patch_dim)
 
 
+def normalize_pixel_values(tokenized_data: dict[str, Any], image_processor: Any) -> dict[str, Any]:
+    """Return ``tokenized_data`` with its uint8 ``pixel_values`` normalized for the VLM.
+
+    Normalized (floating-point) pixel values are returned unchanged.
+    """
+    pixels = tokenized_data.get("pixel_values")
+    if pixels is None or pixels.dtype != torch.uint8:
+        return tokenized_data
+    return {**tokenized_data, "pixel_values": _normalize_patches(pixels, image_processor)}
+
+
 def _tokenize_messages(
     messages: list[dict[str, Any]], processor: Any, *, include_closed_thinking: bool
 ) -> dict[str, Any]:
-    """Tokenize messages and normalize resized uint8 camera images."""
+    """Tokenize messages and resize the camera images; ``pixel_values`` stay uint8."""
     text = processor.apply_chat_template(
         messages,
         tokenize=False,
@@ -127,12 +138,35 @@ def _tokenize_messages(
             do_normalize=False,
         )
     )
-    tokenized_data["pixel_values"] = _normalize_patches(
-        tokenized_data["pixel_values"], image_processor
-    )
     if tokenized_data["input_ids"].shape[0] != 1:
         raise ValueError("Edge input preparation expects one sample at a time")
     return tokenized_data
+
+
+def pack_driving_sample(
+    data: dict[str, Any], model_config: Any, processor: Any, *, with_cot: bool = True
+) -> dict[str, Any]:
+    """Tokenize one raw sample and resize its images; ``pixel_values`` stay uint8.
+
+    ``processor`` comes from ``get_processor``. ``with_cot=False`` asks for the trajectory
+    without a CoT. The history tensors include batch and trajectory-group dimensions:
+    ``[1, 1, 20, 3]`` for positions and ``[1, 1, 20, 3, 3]`` for rotations.
+    """
+    canonical = _canonical_inputs(data, model_config)
+    messages = build_conversation(
+        canonical,
+        num_tokens_per_history_traj=model_config.tokens_per_history_traj,
+        include_camera_ids=model_config.include_camera_ids,
+        system_prompt=getattr(model_config, "system_prompt", None),
+        with_cot=with_cot,
+    )
+    tokenized_data = _tokenize_messages(messages, processor, include_closed_thinking=True)
+    xyz, rot = canonical["ego_history_xyz"], canonical["ego_history_rot"]
+    return {
+        "tokenized_data": tokenized_data,
+        "ego_history_xyz": xyz.unsqueeze(0) if xyz.ndim == 3 else xyz,
+        "ego_history_rot": rot.unsqueeze(0) if rot.ndim == 4 else rot,
+    }
 
 
 def prepare_model_inputs(data: dict[str, Any], model_config: Any, tokenizer: Any) -> dict[str, Any]:
@@ -142,22 +176,12 @@ def prepare_model_inputs(data: dict[str, Any], model_config: Any, tokenizer: Any
     The returned history tensors include batch and trajectory-group dimensions:
     ``[1, 1, 20, 3]`` for positions and ``[1, 1, 20, 3, 3]`` for rotations.
     """
-    canonical = _canonical_inputs(data, model_config)
-    messages = build_conversation(
-        canonical,
-        num_tokens_per_history_traj=model_config.tokens_per_history_traj,
-        include_camera_ids=model_config.include_camera_ids,
-        system_prompt=getattr(model_config, "system_prompt", None),
+    processor = get_processor(tokenizer, model_config)
+    packed = pack_driving_sample(data, model_config, processor)
+    packed["tokenized_data"] = normalize_pixel_values(
+        packed["tokenized_data"], processor.image_processor
     )
-    tokenized_data = _tokenize_messages(
-        messages, get_processor(tokenizer, model_config), include_closed_thinking=True
-    )
-    xyz, rot = canonical["ego_history_xyz"], canonical["ego_history_rot"]
-    return {
-        "tokenized_data": tokenized_data,
-        "ego_history_xyz": xyz.unsqueeze(0) if xyz.ndim == 3 else xyz,
-        "ego_history_rot": rot.unsqueeze(0) if rot.ndim == 4 else rot,
-    }
+    return packed
 
 
 def prepare_vqa_inputs(
@@ -175,11 +199,9 @@ def prepare_vqa_inputs(
         include_camera_ids=model_config.include_camera_ids,
         system_prompt=getattr(model_config, "system_prompt", None),
     )
-    return {
-        "tokenized_data": _tokenize_messages(
-            messages, get_processor(tokenizer, model_config), include_closed_thinking=False
-        )
-    }
+    processor = get_processor(tokenizer, model_config)
+    tokenized_data = _tokenize_messages(messages, processor, include_closed_thinking=False)
+    return {"tokenized_data": normalize_pixel_values(tokenized_data, processor.image_processor)}
 
 
 def to_device(

@@ -67,6 +67,10 @@ def replace_padding_after_eos(
     return token_ids
 
 
+class MissingAnchorError(ValueError):
+    """A generated CoT has no ``<|traj_future_start|>`` within the length limit."""
+
+
 def find_eos_offset(
     sequences: torch.Tensor,
     eos_token_id: int,
@@ -74,12 +78,14 @@ def find_eos_offset(
 ) -> torch.Tensor:
     """Return the offset after the first anchor, rejecting incomplete CoTs."""
     if sequences.ndim != 2 or sequences.shape[1] == 0:
-        raise ValueError("No <traj_future_start> token found: generated sequences are empty.")
+        raise MissingAnchorError(
+            "No <traj_future_start> token found: generated sequences are empty."
+        )
     mask = sequences == eos_token_id
     has_eos = mask.any(dim=1)
     if not has_eos.all():
         rows = (~has_eos).nonzero(as_tuple=True)[0].tolist()
-        raise ValueError(
+        raise MissingAnchorError(
             f"No <traj_future_start> token found in generated rows {rows}. "
             "Increase max_generation_length or check the prompt and checkpoint tokenizer."
         )

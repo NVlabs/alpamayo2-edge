@@ -51,11 +51,15 @@ def maybe_compile(fn: Callable, enabled: bool, mode: str) -> Callable:
 
 
 class AccelStats:
-    """Graph builds and eager fallbacks, reported per accelerated model."""
+    """Graph builds and eager fallbacks, reported per accelerated model.
+
+    Once ``frozen`` (``AccelHandle.freeze``), a graph build raises.
+    """
 
     def __init__(self) -> None:
         self.builds: list[dict[str, Any]] = []
         self.fallbacks: Counter[str] = Counter()
+        self.frozen = False
 
     def fallback(self, reason: str) -> None:
         self.fallbacks[reason] += 1
@@ -92,6 +96,10 @@ class GraphedCall:
         device: torch.device,
         restore: Callable[[], None] | None = None,
     ) -> None:
+        if stats.frozen:
+            raise RuntimeError(
+                f"No {name} graph was captured for {key} before the graphs were frozen"
+            )
         self.fn, self.args, self.graph, self.device = fn, args, None, device
         start = time.perf_counter()
         if cuda_graph:

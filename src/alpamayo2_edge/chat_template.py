@@ -20,6 +20,7 @@ DRIVING_TASK = (
     "Your task: output the chain-of-thought reasoning of the driving process, "
     "then output the future trajectory."
 )
+TRAJECTORY_TASK = "Your task: output the future trajectory."
 # Driving answers follow an empty think block, which the prompt supplies.
 CLOSED_THINKING = "<think></think>"
 
@@ -66,11 +67,14 @@ def build_conversation(
     num_tokens_per_history_traj: int = 57,
     include_camera_ids: bool = True,
     system_prompt: str | None = None,
+    with_cot: bool = True,
 ) -> list[dict[str, Any]]:
     """Compose a sorted raw sample into the checkpoint's generation prompt.
 
     Trajectory placeholders are replaced with discretized history tokens by the
     model. Neither an answer nor a future trajectory is included in this prompt.
+    An empty navigation text leaves out the navigation line. ``with_cot=False`` asks
+    for the trajectory without a CoT.
     """
     content = _image_content(data, include_camera_ids)
     content.extend(
@@ -82,12 +86,17 @@ def build_conversation(
                 + "<|traj_history|>" * num_tokens_per_history_traj
                 + "<|traj_history_end|>",
             },
-            {"type": "text", "text": "\n"},
-            {"type": "text", "text": "Navigation input is: " + data["nav_text"][0]},
-            {"type": "text", "text": "\n"},
-            {"type": "text", "text": DRIVING_TASK},
         ]
     )
+    if data["nav_text"][0].strip():
+        content.extend(
+            [
+                {"type": "text", "text": "\n"},
+                {"type": "text", "text": "Navigation input is: " + data["nav_text"][0]},
+            ]
+        )
+    task = DRIVING_TASK if with_cot else TRAJECTORY_TASK
+    content.extend([{"type": "text", "text": "\n"}, {"type": "text", "text": task}])
     return _conversation(data, content, system_prompt)
 
 
