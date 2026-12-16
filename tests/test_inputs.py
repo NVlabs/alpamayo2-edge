@@ -102,7 +102,6 @@ def test_prompt_preserves_camera_order_relative_timestamps_and_navigation():
         ("ego_history_xyz", torch.zeros(1, 16, 3), "20"),
         ("ego_history_rot", torch.zeros(1, 20, 3), "20"),
         ("nav_text", "Continue straight", "one-element"),
-        ("nav_text", [""], "nonempty"),
     ],
 )
 def test_raw_schema_rejects_silent_alignment_errors(field, value, error):
@@ -307,3 +306,65 @@ def test_local_checkpoint_vqa_packs_24_images_and_only_removes_assistant_thinkin
     assert vqa["image_grid_thw"].unique(dim=0).shape[0] == 1
     image_tokens = vqa["input_ids"].eq(model_config.vlm_config.image_token_id)
     torch.testing.assert_close(vqa["mm_token_type_ids"], image_tokens.long())
+
+
+def _prompt_text(data, **kwargs):
+    from alpamayo2_edge.chat_template import build_conversation
+
+    content = build_conversation(canonicalize_sample(data), **kwargs)[1]["content"]
+    return "".join(entry["text"] if entry["type"] == "text" else "[IMAGE]" for entry in content)
+
+
+@pytest.mark.parametrize("nav_text", ["", "  "])
+def test_prompt_without_navigation_leaves_out_the_navigation_line(nav_text):
+    data = raw_sample()
+    data["nav_text"] = [nav_text]
+    text = _prompt_text(data)
+    assert "Navigation input" not in text
+    assert text.endswith(
+        "<|traj_history_end|>\nYour task: output the chain-of-thought reasoning of the driving "
+        "process, then output the future trajectory."
+    )
+
+
+def test_prompt_without_cot_asks_for_the_trajectory():
+    text = _prompt_text(raw_sample(), with_cot=False)
+    assert text.endswith(
+        "\nNavigation input is: Continue straight\nYour task: output the future trajectory."
+    )
+
+
+def test_frames_of_different_sizes_are_accepted_as_a_list():
+    data = raw_sample()
+    sizes = {0: (16, 32), 1: (32, 64), 2: (16, 32), 3: (16, 32), 5: (16, 32), 6: (32, 64)}
+    data["image_frames"] = [
+        torch.full((1, 3, *sizes[camera]), index, dtype=torch.uint8)
+        for index, camera in enumerate(data["camera_indices"].tolist())
+    ]
+    # Reverse the input order; sorting must keep every frame with its camera and time.
+    order = list(reversed(range(22)))
+    data["image_frames"] = [data["image_frames"][index] for index in order]
+    data["camera_indices"] = data["camera_indices"][order]
+    data["absolute_timestamps"] = data["absolute_timestamps"][order]
+    canonical = canonicalize_sample(data)
+    assert [int(frame[0, 0, 0, 0]) for frame in canonical["image_frames"]] == list(range(22))
+    assert [tuple(frame.shape[-2:]) for frame in canonical["image_frames"]] == [
+        sizes[camera] for camera in canonical["camera_indices"].tolist()
+    ]
+    data["image_frames"][0] = data["image_frames"][0].float()
+    with pytest.raises(ValueError, match="uint8"):
+        validate_sample(data)
+
+
+def test_uint8_patches_normalize_as_the_processor_normalizes():
+    from transformers import Cosmos3EdgeImageProcessor
+
+    processor = Cosmos3EdgeImageProcessor(image_mean=[0.1, 0.5, 0.9], image_std=[0.2, 0.4, 0.8])
+    image = torch.randint(0, 256, (3, 64, 96), dtype=torch.uint8)
+    raw = processor(
+        images=[image], do_resize=False, do_rescale=False, do_normalize=False, return_tensors="pt"
+    )["pixel_values"]
+    expected = processor(images=[image], do_resize=False, return_tensors="pt")["pixel_values"]
+    normalized = helper.normalize_pixel_values({"pixel_values": raw}, processor)
+    torch.testing.assert_close(normalized["pixel_values"], expected)
+    assert helper.normalize_pixel_values(normalized, processor) is normalized

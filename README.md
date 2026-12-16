@@ -318,6 +318,43 @@ reused across multiple clips. `load_model` also accepts a local model directory.
 The third model return value is a placeholder log probability and should not be
 used to rank candidates. The CLI checks trajectory shapes and finite values.
 
+### Rollouts for reinforcement learning
+
+`alpamayo2_edge.rollout` samples one CoT per input row and denoises several
+trajectories behind it, for a batch of left-padded requests. The caller passes the
+flow-matching sampler, so that a trainer can record the sampled path and score it
+again later:
+
+```python
+from alpamayo2_edge import rollout
+from alpamayo2_edge.helper import get_processor
+
+processor = get_processor(model.tokenizer, model.config)
+# Pack each request on the CPU as it arrives; with_cot=False asks for the trajectory alone.
+packed = [rollout.pack(sample, model.config, processor) for sample in samples]
+packed = [to_device(sample, device="cuda") for sample in packed]
+batch = rollout.collate(packed, model.tokenizer.pad_token_id, processor.image_processor)
+
+
+def sampler(velocity, shape):
+    # The model's own Euler sampler; a trainer records its path here.
+    return model.expert.diffusion.sample(shape[0], velocity, device="cuda")
+
+
+with torch.autocast("cuda", dtype=torch.bfloat16):
+    result = rollout.sample_rollout(
+        model, batch, num_samples=4, sampler=sampler, top_p=0.98, top_k=None, temperature=0.6
+    )
+# result.xyz [rows, 4, 64, 3], result.rot, result.cot_ids [rows, L], result.cot_text
+```
+
+The sampler must call `velocity(x=x, t=t)` with exactly `shape[0]` states (`t` has
+shape `[shape[0], 1, 1]`), and must not keep `velocity` after it returns: the next
+call on the model overwrites the KV cache that it reads. The prompt followed by
+`cot_ids` is the context that the expert attended. `sample_rollout` raises
+`rollout.MissingAnchorError` when a CoT does not reach `<|traj_future_start|>`
+within `max_generation_length` tokens.
+
 ## Accelerated inference
 
 You can opt-in basic speedups using `torch.compile`, CUDA graphs, FA2 and kernal auto-tuning.
@@ -352,8 +389,9 @@ Caveats:
   setting builds new graphs on first use;
   [warm up](docs/acceleration.md#compilation-shapes-and-memory) to keep them out
   of live operation.
-- With several CoTs, the prefill runs eagerly and the expert graph replays only
-  when all CoTs have the same length.
+- With several CoTs, a left-padded batch or `max_rows`, the prefill runs eagerly.
+  The expert replays one graph for the whole Euler loop for a single CoT without
+  `max_rows`, and one graph per velocity call otherwise.
 - Accelerated outputs are not bitwise identical to the default path: compiled
   kernels round BF16 differently, which can change a sampled token where two
   candidates are nearly tied.

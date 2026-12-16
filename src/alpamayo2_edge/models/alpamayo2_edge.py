@@ -4,6 +4,7 @@
 """Standalone inference for the trained Alpamayo 2 Edge checkpoint."""
 
 import copy
+from dataclasses import dataclass
 from typing import Any
 
 import hydra.utils as hyu
@@ -19,6 +20,7 @@ from alpamayo2_edge.config import (
     build_alpamayo2_edge_tokenizer,
     resolve_checkpoint_name_or_path,
 )
+from alpamayo2_edge.diffusion.base import StepFn
 from alpamayo2_edge.models.expert import ExpertModel
 from alpamayo2_edge.models.expert_utils import (
     StopAfterEOS,
@@ -53,6 +55,37 @@ class MaskTokenIdsLogitsProcessor(LogitsProcessor):
     def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
         scores[:, self.token_ids] = -torch.inf
         return scores
+
+
+@dataclass
+class Cot:
+    """Sampled CoTs and the VLM cache that holds them, for the expert.
+
+    Row ``r`` is one prompt followed by one CoT up to and including the anchor
+    ``<|traj_future_start|>``. The expert denoises ``samples_per_cot`` trajectories behind
+    each row. ``cache`` holds the rows' first ``length`` columns.
+    """
+
+    sequences: torch.Tensor  # [rows, columns]: prompt, CoT, then padding after the anchor
+    prompt_length: int
+    cache: Any
+    length: int  # the longest CoT's end: offsets.max()
+    offsets: torch.Tensor  # [rows]: each CoT's end, after its anchor
+    rope_deltas: torch.Tensor  # [rows, 1]: rotary position minus cache column
+    prefix_mask: torch.Tensor  # [rows, prompt_length]: 0 at the prompt's left padding
+    samples_per_cot: int
+
+    @property
+    def rows(self) -> int:
+        return self.sequences.shape[0]
+
+    @property
+    def generated_ids(self) -> torch.Tensor:
+        """``[rows, columns - prompt_length]``: each CoT up to and including the anchor, then -1."""
+        generated = self.sequences[:, self.prompt_length :].clone()
+        columns = torch.arange(generated.shape[1], device=generated.device)
+        ends = self.offsets - self.prompt_length
+        return generated.masked_fill_(columns[None, :] >= ends[:, None], -1)
 
 
 class Alpamayo2Edge(PreTrainedModel):
@@ -160,75 +193,8 @@ class Alpamayo2Edge(PreTrainedModel):
         outputs.rope_deltas = rope_deltas
         return outputs
 
-    def _sample_actions(
-        self,
-        cache: Any,
-        prefix_length: int,
-        position_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        expert_batch: int,
-        device: torch.device,
-        diffusion_kwargs: dict[str, Any] | None,
-    ) -> torch.Tensor:
-        """Denoise expert actions conditioned on the VLM cache cropped to ``prefix_length``."""
-        action_dims = self.expert.action_space.get_action_space_dims()
-
-        # SDPA/eager require the caller's explicit 4D noncausal mask: is_causal
-        # alone would leave HF's upstream causal-mask construction in effect.
-        def step_fn(x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
-            embeddings = self.expert.action_in_proj(x, t).reshape(expert_batch, action_dims[0], -1)
-            try:
-                outputs = self.expert.expert(
-                    inputs_embeds=embeddings,
-                    position_ids=position_ids,
-                    past_key_values=cache,
-                    attention_mask=attention_mask,
-                    use_cache=True,
-                    is_causal=False,
-                )
-            finally:
-                # Each diffusion step conditions on the original CoT only.
-                cache.crop(prefix_length)
-            return self.expert.action_out_proj(outputs.last_hidden_state).reshape(-1, *action_dims)
-
-        return self.expert.diffusion.sample(
-            batch_size=expert_batch,
-            step_fn=step_fn,
-            device=device,
-            return_all_steps=False,
-            **(diffusion_kwargs or {}),
-        )
-
-    @torch.inference_mode()
-    def sample_trajectories_from_data(
-        self,
-        data: dict[str, Any],
-        top_p: float = 0.98,
-        top_k: int | None = None,
-        temperature: float = 0.6,
-        num_traj_samples: int = 1,
-        num_traj_sets: int = 1,
-        max_generation_length: int | None = None,
-        diffusion_kwargs: dict[str, Any] | None = None,
-        return_extra: bool = False,
-    ) -> tuple:
-        """Return XYZ, rotations and placeholder log probabilities.
-
-        Trajectory dimensions are ``[batch, sets, samples, waypoints, ...]``.
-        Each candidate has an independent CoT. Decoded text uses the same first
-        three dimensions; generated token IDs flatten those dimensions.
-        A missing ``<|traj_future_start|>`` raises before running the expert.
-        """
-        if not self.config.enable_expert:
-            raise ValueError("Alpamayo2Edge trajectory inference requires an expert checkpoint.")
-        for name, value in (
-            ("num_traj_sets", num_traj_sets),
-            ("num_traj_samples", num_traj_samples),
-        ):
-            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-                raise ValueError(f"{name} must be a positive integer.")
-        if max_generation_length is not None and max_generation_length < 1:
-            raise ValueError("max_generation_length must be positive.")
+    def _fuse_history(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The packed prompt with the ego history fused into its trajectory tokens."""
         tokenized_data = dict(data["tokenized_data"])
         traj_data = {key: data[key] for key in ("ego_history_xyz", "ego_history_rot")}
         input_ids = fuse_traj_tokens(
@@ -249,8 +215,27 @@ class Alpamayo2Edge(PreTrainedModel):
             token_types[input_ids == self.config.vlm_config.image_token_id] = 1
             token_types[input_ids == self.config.vlm_config.video_token_id] = 2
             tokenized_data["mm_token_type_ids"] = token_types
-        batch_size, prompt_length = input_ids.shape
-        n_samples_total = num_traj_sets * num_traj_samples
+        return tokenized_data
+
+    def _generate_cot(
+        self,
+        tokenized_data: dict[str, Any],
+        *,
+        cots_per_prompt: int,
+        samples_per_cot: int,
+        top_p: float,
+        top_k: int | None,
+        temperature: float,
+        max_generation_length: int | None,
+    ) -> Cot:
+        """Sample ``cots_per_prompt`` CoTs per prompt and cache each up to its anchor.
+
+        A CoT ends at the first ``<|traj_future_start|>`` from the last prompt token on. A
+        prompt that ends with the anchor therefore has an empty CoT. A CoT without the
+        anchor raises ``MissingAnchorError``.
+        """
+        input_ids = tokenized_data["input_ids"]
+        prompt_length = input_ids.shape[1]
         anchor = self.config.traj_ids["future_start"]
         generation_config = copy.deepcopy(self.vlm.generation_config)
         generation_config.top_p = top_p
@@ -286,21 +271,20 @@ class Alpamayo2Edge(PreTrainedModel):
         vlm_outputs = self._generate_with_shared_prefill(
             tokenized_data,
             generation_config=generation_config,
-            n_samples_total=n_samples_total,
+            n_samples_total=cots_per_prompt,
             logits_processor=processors,
             stopping_criteria=StoppingCriteriaList([StopAfterEOS(anchor)]),
         )
         sequences = vlm_outputs.sequences
-        # Search only the generated continuation, never an example in the prompt.
-        offsets = (
-            find_eos_offset(sequences[:, prompt_length:], anchor, input_ids.device) + prompt_length
-        )
+        # Search the CoT only, never an example in the prompt.
+        start = prompt_length - 1
+        offsets = find_eos_offset(sequences[:, start:], anchor, input_ids.device) + start
         cache = vlm_outputs.past_key_values
         if cache is None:
             raise RuntimeError("The VLM did not return the KV cache needed by the expert.")
         rope_deltas = vlm_outputs.rope_deltas
-        expert_batch = batch_size * n_samples_total
-        prefix_mask = tokenized_data["attention_mask"].repeat_interleave(n_samples_total, dim=0)
+        rows = sequences.shape[0]
+        prefix_mask = tokenized_data["attention_mask"].repeat_interleave(cots_per_prompt, dim=0)
         # HF5 expresses MRoPE deltas relative to unpadded text positions. Cache
         # offsets include prompt padding, so remove it for both continuation and
         # expert rotary positions (without changing the cache-column masks).
@@ -312,13 +296,10 @@ class Alpamayo2Edge(PreTrainedModel):
             # forwarded it. Finish only the uncached text, reusing the vision cache.
             missing_ids = sequences[:, cached_length:prefix_length]
             text_positions = torch.arange(cached_length, prefix_length, device=input_ids.device)
-            positions = text_positions[None, None, :].expand(3, expert_batch, -1)
+            positions = text_positions[None, None, :].expand(3, rows, -1)
             positions = positions + rope_deltas[None, :, :]
             completed_mask = torch.cat(
-                [
-                    prefix_mask,
-                    prefix_mask.new_ones((expert_batch, prefix_length - prompt_length)),
-                ],
+                [prefix_mask, prefix_mask.new_ones((rows, prefix_length - prompt_length))],
                 dim=1,
             )
             self.vlm.model.language_model(
@@ -330,50 +311,144 @@ class Alpamayo2Edge(PreTrainedModel):
             )
         cache.crop(prefix_length)
         sequences = sequences.clone()
-        sequences[:, prompt_length:] = replace_padding_after_eos(
-            sequences[:, prompt_length:], anchor, self.tokenizer.pad_token_id
+        sequences[:, start:] = replace_padding_after_eos(
+            sequences[:, start:], anchor, self.tokenizer.pad_token_id
         )
+        return Cot(
+            sequences=sequences,
+            prompt_length=prompt_length,
+            cache=cache,
+            length=prefix_length,
+            offsets=offsets,
+            rope_deltas=rope_deltas,
+            prefix_mask=prefix_mask,
+            samples_per_cot=samples_per_cot,
+        )
+
+    def _velocity(self, cot: Cot) -> StepFn:
+        """The expert's velocity ``step_fn(x=..., t=...)`` behind each CoT.
+
+        ``x`` is ``[cot.rows * cot.samples_per_cot, *action_dims]``, ordered by CoT, and
+        ``t`` is ``[same rows, 1, 1]``. The step function reads ``cot.cache``: call it only
+        while no other sampling call runs on the model.
+        """
+        cache, repeats = cot.cache, cot.samples_per_cot
+        offsets, rope_deltas, prefix_mask = cot.offsets, cot.rope_deltas, cot.prefix_mask
+        if repeats > 1:
+            # Every trajectory behind a CoT attends its own copy of the CoT's cache.
+            cache.batch_repeat_interleave(repeats)
+            offsets = offsets.repeat_interleave(repeats, dim=0)
+            rope_deltas = rope_deltas.repeat_interleave(repeats, dim=0)
+            prefix_mask = prefix_mask.repeat_interleave(repeats, dim=0)
+        expert_batch = cot.rows * repeats
         action_dims = self.expert.action_space.get_action_space_dims()
         position_ids, attention_mask = build_expert_pos_ids_and_attn_mask(
             offset=offsets,
             rope_deltas=rope_deltas,
-            kv_cache_seq_len=prefix_length,
+            kv_cache_seq_len=cot.length,
             n_diffusion_tokens=action_dims[0],
             b_star=expert_batch,
-            device=input_ids.device,
+            device=offsets.device,
             prefix_mask=prefix_mask,
         )
         implementation = self.expert.expert.config._attn_implementation
         if implementation == "flash_attention_2":
             # FA2 takes a padding mask; is_causal=False controls its kernel.
             attention_mask = attention_mask[:, 0, 0].eq(0).to(prefix_mask.dtype)
-        sampled_action = self._sample_actions(
-            cache,
-            prefix_length,
-            position_ids,
-            attention_mask,
-            expert_batch,
-            input_ids.device,
-            diffusion_kwargs,
+
+        # SDPA/eager require the caller's explicit 4D noncausal mask: is_causal
+        # alone would leave HF's upstream causal-mask construction in effect.
+        def step_fn(*, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+            embeddings = self.expert.action_in_proj(x, t).reshape(expert_batch, action_dims[0], -1)
+            try:
+                outputs = self.expert.expert(
+                    inputs_embeds=embeddings,
+                    position_ids=position_ids,
+                    past_key_values=cache,
+                    attention_mask=attention_mask,
+                    use_cache=True,
+                    is_causal=False,
+                )
+            finally:
+                # Each diffusion step conditions on the original CoT only.
+                cache.crop(cot.length)
+            return self.expert.action_out_proj(outputs.last_hidden_state).reshape(-1, *action_dims)
+
+        return step_fn
+
+    def _sample_actions(self, cot: Cot, diffusion_kwargs: dict[str, Any] | None) -> torch.Tensor:
+        """Denoise one action sample per trajectory behind each CoT with ``FlowMatching``."""
+        return self.expert.diffusion.sample(
+            batch_size=cot.rows * cot.samples_per_cot,
+            step_fn=self._velocity(cot),
+            device=cot.offsets.device,
+            return_all_steps=False,
+            **(diffusion_kwargs or {}),
         )
-        pred_xyz, pred_rot = self.expert.action_space.action_to_traj(
-            sampled_action,
-            traj_data["ego_history_xyz"][:, -1].repeat_interleave(n_samples_total, dim=0),
-            traj_data["ego_history_rot"][:, -1].repeat_interleave(n_samples_total, dim=0),
+
+    def _trajectories(
+        self, actions: torch.Tensor, data: dict[str, Any], per_row: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Positions and rotations of ``per_row`` consecutive actions per input row."""
+        return self.expert.action_space.action_to_traj(
+            actions,
+            data["ego_history_xyz"][:, -1].repeat_interleave(per_row, dim=0),
+            data["ego_history_rot"][:, -1].repeat_interleave(per_row, dim=0),
         )
+
+    @torch.inference_mode()
+    def sample_trajectories_from_data(
+        self,
+        data: dict[str, Any],
+        top_p: float = 0.98,
+        top_k: int | None = None,
+        temperature: float = 0.6,
+        num_traj_samples: int = 1,
+        num_traj_sets: int = 1,
+        max_generation_length: int | None = None,
+        diffusion_kwargs: dict[str, Any] | None = None,
+        return_extra: bool = False,
+    ) -> tuple:
+        """Return XYZ, rotations and placeholder log probabilities.
+
+        Trajectory dimensions are ``[batch, sets, samples, waypoints, ...]``.
+        Each candidate has an independent CoT. Decoded text uses the same first
+        three dimensions; generated token IDs flatten those dimensions.
+        A missing ``<|traj_future_start|>`` raises before running the expert.
+        """
+        if not self.config.enable_expert:
+            raise ValueError("Alpamayo2Edge trajectory inference requires an expert checkpoint.")
+        for name, value in (
+            ("num_traj_sets", num_traj_sets),
+            ("num_traj_samples", num_traj_samples),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{name} must be a positive integer.")
+        if max_generation_length is not None and max_generation_length < 1:
+            raise ValueError("max_generation_length must be positive.")
+        tokenized_data = self._fuse_history(data)
+        batch_size = tokenized_data["input_ids"].shape[0]
+        n_samples_total = num_traj_sets * num_traj_samples
+        cot = self._generate_cot(
+            tokenized_data,
+            cots_per_prompt=n_samples_total,
+            samples_per_cot=1,
+            top_p=top_p,
+            top_k=top_k,
+            temperature=temperature,
+            max_generation_length=max_generation_length,
+        )
+        sampled_action = self._sample_actions(cot, diffusion_kwargs)
+        pred_xyz, pred_rot = self._trajectories(sampled_action, data, n_samples_total)
         shape = (batch_size, num_traj_sets, num_traj_samples)
         pred_xyz = pred_xyz.reshape(*shape, *pred_xyz.shape[1:])
         pred_rot = pred_rot.reshape(*shape, *pred_rot.shape[1:])
         logprob = torch.zeros_like(pred_xyz[..., 0])
         if not return_extra:
             return pred_xyz, pred_rot, logprob
-        decoded = extract_text_tokens(self.tokenizer, sequences)
+        decoded = extract_text_tokens(self.tokenizer, cot.sequences)
         extra = {key: np.asarray(value).reshape(shape) for key, value in decoded.items()}
-        generated_ids = vlm_outputs.sequences[:, prompt_length:].clone()
-        generated_offsets = offsets - prompt_length
-        columns = torch.arange(generated_ids.shape[1], device=generated_ids.device)
-        generated_ids.masked_fill_(columns[None, :] >= generated_offsets[:, None], -1)
-        extra["generated_ids"] = generated_ids
+        extra["generated_ids"] = cot.generated_ids
         return pred_xyz, pred_rot, logprob, extra
 
 

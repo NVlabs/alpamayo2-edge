@@ -83,8 +83,13 @@ accel.remove()  # restore the original methods
   logits processors, sampling, stopping bookkeeping], called through
   `generate(custom_generate=...)`. CUDA-graph RNG is Philox-offset based, so a
   replay draws the same random numbers as eager execution at the same state.
-- **Trajectory expert**: all flow-matching steps (ten by default) form one graph
-  that attends the cached prompt without copying it.
+- **Trajectory expert**: for `sample_trajectories_from_data` with one CoT (without
+  `max_rows`), all flow-matching steps (ten by default) form one graph that
+  attends the cached prompt without copying it. Rollouts
+  (`rollout.sample_rollout`) and calls with several CoTs replay one graph per
+  velocity call instead. Each
+  trajectory reads the cache window of its CoT in place, so the trajectories
+  behind one CoT need no copy of the prompt cache.
 
 Calls outside this envelope run the original eager code, counted under
 `fallbacks` in `describe()` / `report.json`:
@@ -92,9 +97,34 @@ Calls outside this envelope run the original eager code, counted under
 | Situation | Graphed parts |
 | --- | --- |
 | One CoT (the CLI default, `1 x 1`) | All three |
-| Several CoTs (`num_traj_sets * num_traj_samples > 1`) | Decode. The prefill always runs eagerly into the static cache. The expert graph replays only when all CoTs have the same length; otherwise the expert runs eagerly |
-| Left-padded batches, video inputs and text-only inputs | None |
+| Several CoTs (`num_traj_sets * num_traj_samples > 1`) | Decode and expert. The prefill runs eagerly into the static cache |
+| Left-padded batches (as in batched rollouts) and every call with `max_rows` | Decode and expert. The prefill runs eagerly into the static cache |
+| Padding that is not on the left, video inputs and text-only inputs | None |
 | Other logits processors, stopping criteria or streamers | All three, but sampling runs in HF's eager loop around the graphed decoder step |
+
+## Batched serving
+
+A server that batches requests, for example a reinforcement learning rollout
+worker, calls the model with a different number of rows each time. Set `max_rows`
+to the largest number of CoTs per call. One KV cache and one set of graphs of that
+size then serve every call, and a smaller call leaves the other rows idle. With
+`max_rows`, the prefill runs eagerly, so a lone request after a batched warm-up
+needs no prefill graph:
+
+```python
+accel = enable_acceleration(model, AccelConfig(mode="compile", max_rows=8))
+for num_samples in served_sample_counts:  # build the graphs at load time
+    rollout.sample_rollout(
+        model, longest_batch, num_samples=num_samples, sampler=sampler,
+        top_p=top_p, top_k=top_k, temperature=temperature,
+    )
+accel.freeze()  # later calls replay graphs; a call that needs a new graph raises
+```
+
+`freeze()` makes a missing graph an error instead of a stall of tens of seconds
+in the middle of serving. Warm up with the longest prompt and with the sampler
+and sampling arguments that the server uses, before other threads use the GPU:
+a kernel that another thread launches during a capture is recorded into the graph.
 
 ## Compilation, shapes and memory
 
@@ -104,18 +134,16 @@ by default; set `TORCHINDUCTOR_CACHE_DIR` and `TRITON_CACHE_DIR` to a persistent
 directory to reuse them across processes and machines with the same GPU.
 
 Graphs have static shapes. A new image resolution or camera set, a prompt that
-crosses a 256-token bucket, a different number of CoTs, a different
-`max_generation_length`, different sampling settings, or a different number of
-diffusion steps builds new graphs on first use. With several CoTs, the expert
-graph replays only when all CoTs have the same length. It is captured on the
-first call with that shape, normally the warm-up, even though that call's CoTs
-usually differ in length and run the expert eagerly. A later call whose CoTs
-happen to end together therefore replays the graph instead of compiling
-mid-stream.
+crosses a 256-token bucket, a different number of CoTs (without `max_rows`), a
+different `max_generation_length`, different sampling settings, or a different
+number of diffusion steps builds new graphs on first use. The whole-loop expert
+graph serves calls with one CoT in a one-row cache; other calls use the
+per-velocity-call expert graph, which does not depend on the number of diffusion
+steps. The choice depends on shapes only, so a warm-up covers it.
 
 Graphs, their static input buffers and each graph's private memory pool stay
 allocated while acceleration is installed. The static KV cache, one row per CoT
-sized to the prompt, `max_generation_length` and the action tokens (rounded up
+(or `max_rows` rows) sized to the prompt, `max_generation_length` and the action tokens (rounded up
 to 256 tokens), persists between calls.
 
 Accelerated outputs are not bitwise identical to eager outputs. Compiled kernels

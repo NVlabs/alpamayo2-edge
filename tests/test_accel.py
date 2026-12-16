@@ -6,10 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from alpamayo2_edge import rollout
 from alpamayo2_edge.accel import AccelConfig, FlashKVCache, enable_acceleration, resolve_kernels
 from alpamayo2_edge.accel import kernels as kernels_module
 from alpamayo2_edge.accel.decode import MaskColumns
-from alpamayo2_edge.accel.expert import _mask_hides_tokens
 
 ANCHOR = 9
 # Two patch grids, as the side and front cameras have: 16 and 24 patches per image.
@@ -148,12 +148,13 @@ def _sample_with_prefix_cache(model, inputs, **kwargs):
     sample_actions = model._sample_actions
     columns = []
 
-    def capture(cache, prefix_length, *args):
+    def capture(cot, diffusion_kwargs):
+        length = cot.length
         columns.extend(
-            torch.stack([layer.keys[:, :, :prefix_length], layer.values[:, :, :prefix_length]])
-            for layer in cache.layers
+            torch.stack([layer.keys[:, :, :length], layer.values[:, :, :length]])
+            for layer in cot.cache.layers
         )
-        return sample_actions(cache, prefix_length, *args)
+        return sample_actions(cot, diffusion_kwargs)
 
     model._sample_actions = capture
     try:
@@ -213,15 +214,15 @@ def test_config_validation_and_recompile_limit(monkeypatch):
     with pytest.raises(ValueError, match="mode"):
         AccelConfig(mode="fast")
     dynamo_config = torch._dynamo.config
-    monkeypatch.setattr(dynamo_config, "recompile_limit", 8)
-    first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
-    handles = [enable_acceleration(model, _cpu_config()) for model in (first, second)]
-    assert dynamo_config.recompile_limit == 64
-    handles[0].remove()
-    handles[0].remove()  # A second removal does nothing.
-    assert dynamo_config.recompile_limit == 64  # The other model still needs it.
-    handles[1].remove()
-    assert dynamo_config.recompile_limit == 8
+    with dynamo_config.patch(recompile_limit=8):
+        first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
+        handles = [enable_acceleration(model, _cpu_config()) for model in (first, second)]
+        assert dynamo_config.recompile_limit == 64
+        handles[0].remove()
+        handles[0].remove()  # A second removal does nothing.
+        assert dynamo_config.recompile_limit == 64  # The other model still needs it.
+        handles[1].remove()
+        assert dynamo_config.recompile_limit == 8
 
 
 def test_mask_columns_matches_mask_token_ids_processor():
@@ -231,14 +232,6 @@ def test_mask_columns_matches_mask_token_ids_processor():
     expected = MaskTokenIdsLogitsProcessor([2, 7, 19])(None, scores.clone())
     actual = MaskColumns([2, 7, 19], scores.device)(None, scores.clone())
     torch.testing.assert_close(actual, expected)
-
-
-def test_expert_mask_detection():
-    assert not _mask_hides_tokens(torch.zeros(2, 1, 4, 9))
-    assert _mask_hides_tokens(torch.zeros(2, 1, 4, 9).index_fill_(3, torch.tensor([1]), -1e30))
-    assert not _mask_hides_tokens(torch.ones(2, 9, dtype=torch.long))
-    assert _mask_hides_tokens(torch.tensor([[1, 1, 0]]))
-    assert _mask_hides_tokens(torch.tensor([[True, False]]))
 
 
 def test_flash_cache_bookkeeping():
@@ -264,14 +257,42 @@ def test_flash_cache_bookkeeping():
     assert cache.get_seq_length() == 5
     with pytest.raises(RuntimeError, match="rows"):
         cache.update(torch.zeros(1, 2, 1, 4), torch.zeros(1, 2, 1, 4), 0)
-    with pytest.raises(NotImplementedError):
+
+
+def test_flash_cache_fans_out_lazily_and_serves_smaller_calls():
+    cache = FlashKVCache(1, rows=3, max_len=16, n_kv_heads=2, head_dim=4, dtype=torch.float32,
+                         device=torch.device("cpu"))  # fmt: skip
+    with pytest.raises(ValueError, match="3 rows x 16 tokens; the call needs 4 rows"):
+        cache.start(6, torch.zeros(4, dtype=torch.long))
+    # Two of three rows are active; the second prompt is left-padded by two columns.
+    cache.start(6, torch.tensor([3, 4]), torch.tensor([0, 2], dtype=torch.int32))
+    assert cache.active_rows == 2 and cache.batch_size == 2
+    assert cache.rope_delta.tolist() == [3, 4, 0]
+    # The idle row's window is empty.
+    assert cache.leftpad.tolist() == [0, 2, 6]
+    with pytest.raises(NotImplementedError, match="load repeats"):
         cache.batch_repeat_interleave(2)
+    cache.k[0][:2, :6] = torch.arange(2.0).view(2, 1, 1, 1) + 1
+    cache.frozen = True
+    cache.batch_repeat_interleave(3)
+    assert cache.batch_size == 6
+    assert cache.layers[0].keys.shape == (6, 2, 6, 4)
+    assert cache.layers[0].keys[:, 0, 0, 0].tolist() == [1, 1, 1, 2, 2, 2]
+    # A fanned-out cache returns the new keys after the cached keys and stores nothing.
+    keys = torch.full((6, 2, 3, 4), 7.0)
+    out_keys, out_values = cache.update(keys, keys, 0)
+    assert out_keys.shape == out_values.shape == (6, 2, 9, 4)
+    torch.testing.assert_close(out_keys[:, :, 6:], keys)
+    assert cache.get_seq_length() == 6 and not cache.k[0][:, 6:].any()
+    cache.start(4, torch.tensor([1]))
+    assert (cache.active_rows, cache.repeats, cache.frozen) == (1, 1, False)
 
 
-def test_eager_expert_reads_the_flash_cache_like_a_dynamic_cache(monkeypatch):
+@pytest.mark.parametrize("samples_per_cot", [1, 2])
+def test_expert_reads_the_flash_cache_like_a_dynamic_cache(monkeypatch, samples_per_cot):
     from transformers.cache_utils import DynamicCache
 
-    from alpamayo2_edge.models.expert_utils import build_expert_pos_ids_and_attn_mask
+    from alpamayo2_edge.models.alpamayo2_edge import Cot
 
     model = _tiny_model(monkeypatch)
     config = model.vlm.config.text_config
@@ -289,30 +310,33 @@ def test_eager_expert_reads_the_flash_cache_like_a_dynamic_cache(monkeypatch):
     )  # fmt: skip
     flash.load(dynamic, torch.zeros(rows, 1, dtype=torch.long), 1)
     flash.frozen = True
-    # CoTs of different lengths: the mask hides the shorter row's later columns.
-    positions, mask = build_expert_pos_ids_and_attn_mask(
-        offset=torch.tensor([5, 7]),
-        rope_deltas=torch.zeros(rows, 1, dtype=torch.long),
-        kv_cache_seq_len=length,
-        n_diffusion_tokens=4,
-        b_star=rows,
-        device=cpu,
-    )
 
     def sample(cache):
+        # CoTs of different lengths: the shorter row attends its first five columns.
+        cot = Cot(
+            sequences=torch.zeros(rows, length, dtype=torch.long),
+            prompt_length=3,
+            cache=cache,
+            length=length,
+            offsets=torch.tensor([5, 7]),
+            rope_deltas=torch.zeros(rows, 1, dtype=torch.long),
+            prefix_mask=torch.ones(rows, 3, dtype=torch.long),
+            samples_per_cot=samples_per_cot,
+        )
         kwargs = {"inference_step": 2, "generator": torch.Generator().manual_seed(1)}
         with torch.inference_mode():
-            actions = model._sample_actions(cache, length, positions, mask, rows, cpu, kwargs)
+            actions = model._sample_actions(cot, kwargs)
         assert cache.get_seq_length() == length
         return actions
 
     expected = sample(dynamic)
     handle = enable_acceleration(model, _cpu_config())
-    torch.testing.assert_close(sample(flash), expected, rtol=1e-6, atol=1e-6)
+    # The per-step graph reads each row's window; trajectories share their CoT's cache row.
+    torch.testing.assert_close(sample(flash), expected, rtol=1e-5, atol=1e-5)
     report = handle.describe()
-    assert report["fallbacks"] == {"expert_mask": 1}
-    # The graph for this shape is built anyway, ready for CoTs of equal length.
-    assert [build["part"] for build in report["builds"]] == ["expert"]
+    assert report["fallbacks"] == {}
+    assert [build["part"] for build in report["builds"]] == ["expert_step"]
+    assert report["builds"][0]["key"].startswith(f"({rows * samples_per_cot},")
 
 
 @pytest.mark.parametrize("causal", [False, True])
@@ -341,7 +365,7 @@ def test_kvcache_attention_reference_appends_and_attends(causal):
 def test_fused_blocks_match_the_decoder_layer(monkeypatch, block):
     from transformers.cache_utils import DynamicCache
 
-    from alpamayo2_edge.accel.decode import decoder_block, prefill_block
+    from alpamayo2_edge.accel.decode import cache_attention, decoder_block, prefill_block
 
     text = _tiny_model(monkeypatch).vlm.model.language_model
     layer, config = text.layers[0], text.config
@@ -359,7 +383,8 @@ def test_fused_blocks_match_the_decoder_layer(monkeypatch, block):
         k_cache, v_cache = torch.zeros(shape), torch.zeros(shape)
         if block == "decode":
             seqlens = torch.zeros(rows, dtype=torch.int32)
-            actual = decoder_block(layer, hidden, cos, sin, k_cache, v_cache, seqlens, True)
+            attention = cache_attention(k_cache, v_cache, seqlens, True)
+            actual = decoder_block(layer, hidden, cos, sin, attention)
         else:
             fa3 = block == "prefill_fa3"
             actual = prefill_block(layer, hidden, cos, sin, k_cache, v_cache, False, fa3)
@@ -394,6 +419,7 @@ def test_accelerated_sampling_matches_eager_on_cpu(monkeypatch, num_traj_sets):
     for owner, name in (
         (model, "_generate_with_shared_prefill"),
         (model, "_sample_actions"),
+        (model, "_velocity"),
         (model.vlm, "forward"),
     ):
         assert name not in vars(owner)
@@ -425,17 +451,215 @@ def test_generation_limit_on_anchor_completes_the_flash_cache(monkeypatch):
     assert handle.describe()["fallbacks"] == {}
 
 
-def test_padded_prompts_fall_back(monkeypatch):
+def _batch(*samples):
+    # The test patches are already normalized; collate passes them through.
+    return rollout.collate(list(samples), 0, None)
+
+
+def _without_cot(inputs):
+    """``inputs`` with the anchor appended to the prompt, as ``rollout.pack`` builds it."""
+    data = dict(inputs["tokenized_data"])
+    for key, value in (("input_ids", ANCHOR), ("attention_mask", 1), ("mm_token_type_ids", 0)):
+        data[key] = torch.cat([data[key], data[key].new_full((1, 1), value)], dim=1)
+    return {**inputs, "tokenized_data": data}
+
+
+def _two_row_batch(with_cot=True):
+    """Two prompts of different lengths, whose greedy CoTs have four and three tokens."""
+    rows = [_image_inputs(), _image_inputs(last_token=6, seed=1, grids=GRIDS[:4])]
+    return _batch(*(rows if with_cot else map(_without_cot, rows)))
+
+
+def _rollout(model, inputs, num_samples=3, seed=3):
+    """``rollout.sample_rollout`` with the Euler sampler and its path."""
+    device = model.device
+    paths = []
+
+    def sampler(velocity, shape):
+        generator = torch.Generator(device=device).manual_seed(seed)
+        path, _ = model.expert.diffusion.sample(
+            shape[0], velocity, device=device, return_all_steps=True, inference_step=3,
+            generator=generator,
+        )  # fmt: skip
+        paths.append(path)
+        return path[:, -1]
+
+    with (
+        torch.inference_mode(),
+        torch.autocast(device.type, dtype=model.dtype, enabled=model.dtype != torch.float32),
+    ):
+        result = rollout.sample_rollout(
+            model,
+            inputs,
+            num_samples=num_samples,
+            sampler=sampler,
+            top_p=1.0,
+            top_k=1,
+            temperature=1.0,
+            max_generation_length=8,
+        )
+    return result, paths[0]
+
+
+def _assert_same_rollouts(actual, expected, tolerance=1e-5):
+    torch.testing.assert_close(actual[0].cot_ids, expected[0].cot_ids)
+    torch.testing.assert_close(actual[0].xyz, expected[0].xyz, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(actual[0].rot, expected[0].rot, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(actual[1], expected[1], rtol=tolerance, atol=tolerance)
+
+
+def test_left_padded_batch_runs_on_the_graphs(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    inputs = _two_row_batch()
+    assert inputs["tokenized_data"]["attention_mask"][:, 0].tolist() == [1, 0]
+    expected = _sample(model, inputs)
+    assert expected[3]["generated_ids"].tolist() == [[6, 7, 8, ANCHOR, -1], [7, 8, ANCHOR, -1, -1]]
+    handle = enable_acceleration(model, _cpu_config())
+    actual = _sample(model, inputs)
+    torch.testing.assert_close(actual[3]["generated_ids"], expected[3]["generated_ids"])
+    torch.testing.assert_close(actual[0], expected[0], rtol=1e-5, atol=1e-5)
+    report = handle.describe()
+    # The prefill of a batch runs eagerly into the flash cache; the padded rows denoise
+    # with the per-step graph.
+    assert report["fallbacks"] == {"prefill_unsupported": 1}
+    assert sorted(build["part"] for build in report["builds"]) == ["decode_sample", "expert_step"]
+
+
+def test_one_left_padded_row_runs_the_loop_graph(monkeypatch):
+    """The loop graph of a one-row cache skips the prompt's left padding, as eager does."""
     model = _tiny_model(monkeypatch)
     inputs = _image_inputs()
     data = inputs["tokenized_data"]
     for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
-        data[key] = torch.cat([data[key].new_zeros(1, 1), data[key]], dim=1)
+        data[key] = torch.cat([data[key].new_zeros(1, 2), data[key]], dim=1)
+    expected = _sample(model, inputs)
+    handle = enable_acceleration(model, _cpu_config())
+    actual = _sample(model, inputs)
+    torch.testing.assert_close(actual[3]["generated_ids"], expected[3]["generated_ids"])
+    torch.testing.assert_close(actual[0], expected[0], rtol=1e-5, atol=1e-5)
+    assert "expert" in [build["part"] for build in handle.describe()["builds"]]
+
+
+def test_default_path_picks_its_expert_graph_by_shape(monkeypatch):
+    """CoTs of equal length after a warm-up with unequal ones replay the warm-up's graphs."""
+    model = _tiny_model(monkeypatch)
+    one = _image_inputs()
+    equal, unequal = _batch(one, one), _two_row_batch()
+    expected = [_sample(model, inputs) for inputs in (equal, one)]
+    handle = enable_acceleration(model, _cpu_config(max_rows=2))
+    _sample(model, unequal)
+    builds = len(handle.describe()["builds"])
+    handle.freeze()
+    for inputs, reference in zip((equal, one), expected):
+        torch.testing.assert_close(_sample(model, inputs)[0], reference[0], rtol=1e-5, atol=1e-5)
+    assert len(handle.describe()["builds"]) == builds
+
+
+def test_padding_inside_a_prompt_falls_back(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    inputs = _image_inputs()
+    data = inputs["tokenized_data"]
+    # A pad token between the images and the text: only left padding is cached.
+    for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
+        data[key] = torch.cat([data[key][:, :-3], data[key].new_zeros(1, 1), data[key][:, -3:]], 1)
     expected = _sample(model, inputs)
     handle = enable_acceleration(model, _cpu_config())
     actual = _sample(model, inputs)
     torch.testing.assert_close(actual[0], expected[0])
     assert handle.describe()["fallbacks"] == {"decode_padding": 1, "expert_without_flash_cache": 1}
+
+
+@pytest.mark.parametrize("with_cot", [True, False])
+def test_rollout_matches_eager_on_cpu(monkeypatch, with_cot):
+    """One CoT per left-padded row, three trajectories behind it."""
+    model = _tiny_model(monkeypatch)
+    inputs = _two_row_batch(with_cot)
+    expected = _rollout(model, inputs)
+    cot_ids = [[6, 7, 8, ANCHOR], [7, 8, ANCHOR, -1]] if with_cot else [[], []]
+    assert expected[0].cot_ids.tolist() == cot_ids
+    assert expected[0].xyz.shape[:2] == (2, 3)
+    handle = enable_acceleration(model, _cpu_config())
+    _assert_same_rollouts(_rollout(model, inputs), expected)
+    report = handle.describe()
+    assert report["fallbacks"] == {"prefill_unsupported": 1}
+    # Two CoT rows in the decode cache; six expert rows read them without a copy.
+    builds = {build["part"]: build["key"] for build in report["builds"]}
+    assert set(builds) == {"decode_sample", "expert_step"}
+    assert builds["expert_step"].startswith("(6,")
+
+
+@pytest.mark.parametrize("with_cot", [True, False])
+def test_max_rows_serves_every_batch_size_from_one_set_of_graphs(monkeypatch, with_cot):
+    model = _tiny_model(monkeypatch)
+    two = _two_row_batch(with_cot)
+    one = _image_inputs() if with_cot else _without_cot(_image_inputs())
+    expected_one, expected_two = _rollout(model, one, seed=4), _rollout(model, two, seed=5)
+    handle = enable_acceleration(model, _cpu_config(max_rows=3))
+    _assert_same_rollouts(_rollout(model, two, seed=5), expected_two)
+    builds = len(handle.describe()["builds"])
+    handle.freeze()
+    # A lone request after the batched warm-up leaves two rows idle and builds nothing.
+    _assert_same_rollouts(_rollout(model, one, seed=4), expected_one)
+    _assert_same_rollouts(_rollout(model, two, seed=5), expected_two)
+    report = handle.describe()
+    assert len(report["builds"]) == builds == 2
+    assert report["fallbacks"] == {}
+    (cache,) = handle.accelerators[0].caches.values()
+    assert cache.rows == 3
+    with pytest.raises(ValueError, match="max_rows=3"):
+        _rollout(model, _batch(one, one, one, one))
+
+
+def test_frozen_graphs_replay_and_refuse_new_shapes(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    handle = enable_acceleration(model, _cpu_config())
+    inputs = _image_inputs()
+    first = _sample(model, inputs)
+    handle.freeze()
+    torch.testing.assert_close(_sample(model, inputs)[0], first[0])
+    with pytest.raises(RuntimeError, match="frozen"):
+        _sample(model, inputs, num_traj_sets=2)
+    assert len(handle.describe()["builds"]) == 3
+
+
+def test_prefix_and_self_attention_is_one_softmax_over_window_and_own_keys():
+    generator = torch.Generator().manual_seed(4)
+    q = torch.randn(3, 4, 4, 8, generator=generator)
+    k, v = (torch.randn(3, 4, 2, 8, generator=generator) for _ in range(2))
+    k_cache, v_cache = (torch.randn(2, 10, 2, 8, generator=generator) for _ in range(2))
+    # Rows 0 and 1 share cache row 0; row 2 reads a left-padded window of cache row 1.
+    ends, starts, rows = [6, 6, 9], [0, 0, 3], [0, 0, 1]
+    out = kernels_module.prefix_and_self_attention(
+        q, k, v, k_cache.clone(), v_cache.clone(),
+        torch.tensor(ends, dtype=torch.int32),
+        torch.tensor(starts, dtype=torch.int32),
+        torch.tensor(rows, dtype=torch.int32),
+        0.3,
+    )  # fmt: skip
+    for row, (end, start, index) in enumerate(zip(ends, starts, rows, strict=True)):
+        keys = torch.cat([k_cache[index, start:end], k[row]]).repeat_interleave(2, dim=1)
+        values = torch.cat([v_cache[index, start:end], v[row]]).repeat_interleave(2, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q[row], keys) * 0.3
+        expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), values)
+        torch.testing.assert_close(out[row], expected, rtol=1e-5, atol=1e-5)
+
+
+def test_kvcache_attention_skips_left_padding():
+    generator = torch.Generator().manual_seed(4)
+    q = torch.randn(2, 1, 4, 8, generator=generator)
+    k_cache, v_cache = (torch.randn(2, 10, 2, 8, generator=generator) for _ in range(2))
+    k, v = (torch.randn(2, 1, 2, 8, generator=generator) for _ in range(2))
+    seqlens = torch.tensor([5, 5], dtype=torch.int32)
+    leftpad = torch.tensor([0, 2], dtype=torch.int32)
+    out = kernels_module.kvcache_attention(
+        q, k_cache.clone(), v_cache.clone(), k, v, seqlens, 0.3, True, leftpad
+    )
+    for row, start in enumerate([0, 2]):
+        keys = torch.cat([k_cache[row, start:5], k[row]]).repeat_interleave(2, dim=1)
+        values = torch.cat([v_cache[row, start:5], v[row]]).repeat_interleave(2, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q[row], keys) * 0.3
+        expected = torch.einsum("hqk,khd->qhd", scores.softmax(-1), values)
+        torch.testing.assert_close(out[row], expected, rtol=1e-5, atol=1e-5)
 
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
@@ -491,6 +715,37 @@ def test_graph_replays_read_new_inputs_on_gpu(monkeypatch):
     assert expected[3]["generated_ids"][0, :5].tolist() == [5, 6, 7, 8, ANCHOR]
     assert torch.equal(replayed[3]["generated_ids"], expected[3]["generated_ids"])
     torch.testing.assert_close(replayed[0], expected[0], rtol=0.05, atol=0.05)
+
+
+@requires_cuda
+@pytest.mark.parametrize("with_cot", [True, False])
+def test_rollout_replays_cuda_graphs_on_gpu(monkeypatch, with_cot):
+    """A left-padded batch, three trajectories behind each CoT, on the FA2 kernels."""
+    model = _gpu_model(monkeypatch)
+    inputs = _to_cuda(_two_row_batch(with_cot))
+    one = _to_cuda(_image_inputs() if with_cot else _without_cot(_image_inputs()))
+    expected, expected_one = _rollout(model, inputs), _rollout(model, one)
+    handle = enable_acceleration(model, AccelConfig(mode="compile", attention="sdpa", max_rows=4))
+    actual = _rollout(model, inputs)
+    builds = handle.describe()["graph_builds"]
+    again = _rollout(model, inputs)
+    handle.freeze()
+    frozen = _rollout(model, inputs)
+    # A lone request leaves three rows idle on the same graphs.
+    lone = _rollout(model, one)
+    report = handle.describe()
+    assert report["graph_builds"] == builds  # Same shapes: replays only.
+    assert {build["part"] for build in report["builds"]} == {"decode_sample", "expert_step"}
+    # With max_rows the prefill runs eagerly into the flash cache: no fallback is counted.
+    assert report["fallbacks"] == {}
+    torch.testing.assert_close(actual[0].cot_ids, expected[0].cot_ids)
+    for replay in (again, frozen):
+        _assert_same_rollouts(replay, actual, tolerance=0)
+    torch.testing.assert_close(actual[1][:, 0], expected[1][:, 0], rtol=0, atol=0)
+    torch.testing.assert_close(actual[0].xyz, expected[0].xyz, rtol=0.05, atol=0.05)
+    torch.testing.assert_close(lone[0].cot_ids, expected_one[0].cot_ids)
+    torch.testing.assert_close(lone[0].xyz, expected_one[0].xyz, rtol=0.05, atol=0.05)
+    handle.remove()
 
 
 def _generate(model, inputs, n_samples, seed):

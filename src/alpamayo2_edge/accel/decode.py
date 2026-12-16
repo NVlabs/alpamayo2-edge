@@ -8,10 +8,18 @@ model instance and keeps its contract. The prompt is prefilled once into a
 ``FlashKVCache``: as one graph replay for a single-CoT image prompt, otherwise by the
 original eager prefill. ``generate`` then runs ``GraphSampler`` through
 ``custom_generate``. Each token is one replay of [compiled decoder step ->
-generate's logits processors -> sampling -> stopping bookkeeping], followed by one
-host read of the "all rows finished" flag, as in ``GenerationMixin._sample``.
+generate's logits processors -> sampling -> stopping bookkeeping].
+
+Left-padded batches keep their padding in the cache (``FlashKVCache.leftpad``), and the
+attention skips it. With ``max_rows``, one cache and one set of graphs of that many rows
+serve every call; a smaller call leaves the other rows idle.
+
+A ``get_rope_index`` override on the VLM computes the multimodal rotary index on host
+copies. The model's own loop reads one value per image and row, and each read of a device
+tensor waits for the GPU.
 """
 
+import functools
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -37,7 +45,11 @@ from alpamayo2_edge.accel.graphs import (
     maybe_compile,
     override_forward,
 )
-from alpamayo2_edge.accel.kernels import fa3_attention, kvcache_attention
+from alpamayo2_edge.accel.kernels import (
+    fa3_attention,
+    kvcache_attention,
+    prefix_and_self_attention,
+)
 from alpamayo2_edge.models.alpamayo2_edge import (
     MaskDiscreteTrajectoryLogitsProcessor,
     MaskTokenIdsLogitsProcessor,
@@ -87,6 +99,17 @@ class FlashKVCache(Cache):
     and ``crop`` only moves the valid length. Once ``frozen`` (after generation),
     eager ``update`` calls store at the current length, so the anchor completion and
     the eager expert see the same keys and values as with a ``DynamicCache``.
+
+    A call uses the first ``active_rows`` rows. The graphs run every row, so a cache
+    sized for the largest call also serves smaller calls, whose other rows idle. Row
+    ``b`` holds valid keys in columns ``[leftpad[b], length)``: a left-padded prompt
+    keeps its padding, so column ``p`` is position ``p`` of the padded prompt in every
+    row. The window of an idle row is empty.
+
+    ``batch_repeat_interleave`` on a frozen cache is lazy: it only records ``repeats``.
+    Eager readers (an expert without its graphs) then get repeated views, and their
+    ``update`` returns the cached keys and values followed by the new ones without
+    storing them. The expert graphs read each CoT's row in place instead.
     """
 
     def __init__(
@@ -102,37 +125,74 @@ class FlashKVCache(Cache):
         shape = (rows, max_len, n_kv_heads, head_dim)
         self.k = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(n_layers)]
         self.v = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(n_layers)]
-        self.rows, self.max_len = rows, max_len
+        self.rows, self.max_len, self.active_rows = rows, max_len, rows
         self.seqlens = torch.zeros(rows, dtype=torch.int32, device=device)
+        self.leftpad = torch.zeros(rows, dtype=torch.int32, device=device)
         self.rope_delta = torch.zeros(rows, dtype=torch.long, device=device)
         self.input_ids = torch.zeros(rows, 1, dtype=torch.long, device=device)
-        self.length, self.frozen = 0, False
+        self.length, self.repeats, self.frozen = 0, 1, False
         super().__init__(layers=[_FlashLayer(self, index) for index in range(n_layers)])
 
     def view(self, buffer: torch.Tensor) -> torch.Tensor:
-        return buffer[:, : self.length].transpose(1, 2)
+        """HF-layout view of the active rows of one layer, with ``repeats`` copies of each."""
+        view = buffer[: self.active_rows, : self.length].transpose(1, 2)
+        if self.repeats == 1:
+            return view
+        return view.repeat_interleave(self.repeats, dim=0)
 
-    def start(self, length: int, rope_delta: torch.Tensor) -> None:
-        """Mark ``length`` prompt tokens as cached, ready for decoding."""
-        if length + 1 > self.max_len:
-            raise ValueError(f"Prompt length {length} exceeds the cache length {self.max_len}")
-        self.length, self.frozen = length, False
+    def _check_capacity(self, rows: int, length: int) -> None:
+        if length + 1 > self.max_len or rows > self.rows:
+            raise ValueError(
+                f"FlashKVCache holds {self.rows} rows x {self.max_len} tokens; the call needs "
+                f"{rows} rows x {length + 1}"
+            )
+
+    def start(
+        self, length: int, rope_delta: torch.Tensor, leftpad: torch.Tensor | None = None
+    ) -> None:
+        """Mark ``length`` prompt columns as cached in each active row, ready for decoding.
+
+        ``rope_delta`` (``[active rows]``) is the offset from a cache column to its rotary
+        position. ``leftpad`` (``[active rows]``, default 0) counts the padding columns
+        before each row's prompt.
+        """
+        active = rope_delta.numel()
+        self._check_capacity(active, length)
+        self.length, self.repeats, self.frozen = length, 1, False
+        self.active_rows = active
         self.seqlens.fill_(length)
-        self.rope_delta.copy_(rope_delta)
+        self.rope_delta.zero_()
+        self.rope_delta[:active].copy_(rope_delta.reshape(-1))
+        self.leftpad.zero_()
+        if leftpad is not None:
+            self.leftpad[:active].copy_(leftpad)
+        # Idle rows attend only the tokens they decode, not the stale columns before them.
+        self.leftpad[active:] = length
 
-    def load(self, prompt_cache: Cache, rope_deltas: torch.Tensor, repeats: int) -> None:
-        """Copy an eager prefill cache, repeating each batch row ``repeats`` times."""
+    def load(
+        self,
+        prompt_cache: Cache,
+        rope_deltas: torch.Tensor,
+        repeats: int,
+        leftpad: torch.Tensor | None = None,
+    ) -> None:
+        """Copy an eager prefill cache, repeating each batch row ``repeats`` times.
+
+        ``leftpad`` (``[batch]``, default 0) counts each prompt row's padding columns.
+        """
         length = prompt_cache.get_seq_length()
-        if length + 1 > self.max_len:
-            raise ValueError(f"Prompt length {length} exceeds the cache length {self.max_len}")
+        rows = prompt_cache.layers[0].keys.shape[0] * repeats
+        self._check_capacity(rows, length)
         for keys_out, values_out, layer in zip(self.k, self.v, prompt_cache.layers, strict=True):
             keys, values = layer.keys, layer.values
             if repeats > 1:
                 keys = keys.repeat_interleave(repeats, dim=0)
                 values = values.repeat_interleave(repeats, dim=0)
-            keys_out[:, :length].copy_(keys.transpose(1, 2))
-            values_out[:, :length].copy_(values.transpose(1, 2))
-        self.start(length, rope_deltas.reshape(-1).repeat_interleave(repeats))
+            keys_out[:rows, :length].copy_(keys.transpose(1, 2))
+            values_out[:rows, :length].copy_(values.transpose(1, 2))
+        if leftpad is not None:
+            leftpad = leftpad.repeat_interleave(repeats)
+        self.start(length, rope_deltas.reshape(-1).repeat_interleave(repeats), leftpad)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         return self.length
@@ -150,7 +210,7 @@ class FlashKVCache(Cache):
 
     @property
     def batch_size(self) -> int:
-        return self.rows
+        return self.active_rows * self.repeats
 
     def crop(self, tokens_to_remove: int) -> None:
         """``DynamicCache.crop``: a positive value is the legacy absolute length."""
@@ -160,7 +220,10 @@ class FlashKVCache(Cache):
             self.length = max(self.length + tokens_to_remove, 0)
 
     def batch_repeat_interleave(self, repeats: int) -> None:
-        raise NotImplementedError("FlashKVCache is allocated with one row per sampled CoT")
+        """Fan every row out to ``repeats`` rows, lazily (see the class docstring)."""
+        if not self.frozen:
+            raise NotImplementedError("FlashKVCache.load repeats the prompt rows before decoding")
+        self.repeats *= repeats
 
     def batch_select_indices(self, indices: torch.Tensor) -> None:
         raise NotImplementedError("FlashKVCache rows are fixed")
@@ -174,30 +237,60 @@ class FlashKVCache(Cache):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.frozen:
             raise RuntimeError("FlashKVCache is written by the decode graphs until generation ends")
+        rows = self.active_rows * self.repeats
         start = self.length
         end = start + key_states.shape[-2]
-        if key_states.shape[0] != self.rows or end > self.max_len:
+        if key_states.shape[0] != rows or end > self.max_len:
             raise RuntimeError(
-                f"FlashKVCache holds {self.rows} rows x {self.max_len} tokens; got "
+                f"FlashKVCache holds {rows} rows x {self.max_len} tokens; got "
                 f"{key_states.shape[0]} rows ending at {end}"
             )
-        self.k[layer_idx][:, start:end].copy_(key_states.transpose(1, 2))
-        self.v[layer_idx][:, start:end].copy_(value_states.transpose(1, 2))
+        if self.repeats > 1:
+            # Fanned-out rows share their cache row: nothing is stored.
+            layer = self.layers[layer_idx]
+            return (
+                torch.cat([layer.keys, key_states], dim=-2),
+                torch.cat([layer.values, value_states], dim=-2),
+            )
+        self.k[layer_idx][:rows, start:end].copy_(key_states.transpose(1, 2))
+        self.v[layer_idx][:rows, start:end].copy_(value_states.transpose(1, 2))
         if layer_idx == len(self.k) - 1:
             self.length = end
         return (
-            self.k[layer_idx][:, :end].transpose(1, 2),
-            self.v[layer_idx][:, :end].transpose(1, 2),
+            self.k[layer_idx][:rows, :end].transpose(1, 2),
+            self.v[layer_idx][:rows, :end].transpose(1, 2),
         )
 
 
-def decoder_block(layer, hidden, cos, sin, k_cache, v_cache, seqlens, causal: bool):
-    """``Cosmos3EdgeTextDecoderLayer.forward`` with the cache update and attention fused.
+def host_rope_index(original: Callable) -> Callable:
+    """Wrap ``get_rope_index`` to run on host copies and return on the inputs' device.
 
-    Every other operation is the layer's own module, so autocast dtypes match
-    eager. Eager feeds attention keys/queries after RoPE (FP32 when the residual
-    stream is FP32, as in the expert) and autocast casts them to BF16;
-    ``.to(cache dtype)`` is the same cast.
+    The model's loop reads token groups and grid sizes one element at a time. Each read
+    of a device tensor waits for the GPU, once per row and per image, which dominates a
+    batched eager prefill. The host computes the same integer positions and deltas.
+    """
+
+    @functools.wraps(original)
+    def rope_index(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        input_ids = args[0] if args else kwargs["input_ids"]
+        args = tuple(arg.cpu() if isinstance(arg, torch.Tensor) else arg for arg in args)
+        kwargs = {
+            key: value.cpu() if isinstance(value, torch.Tensor) else value
+            for key, value in kwargs.items()
+        }
+        positions, deltas = original(*args, **kwargs)
+        return positions.to(input_ids.device), deltas.to(input_ids.device)
+
+    return rope_index
+
+
+def decoder_block(layer, hidden, cos, sin, attention):
+    """``Cosmos3EdgeTextDecoderLayer.forward`` with ``attention(q, k, v, scale)``.
+
+    ``attention`` fuses the cache access and the attention kernel (``cache_attention``
+    or ``window_attention``). ``q`` and ``k`` (after RoPE) and ``v`` are
+    ``[rows, seq, heads, head_dim]``. Every other operation is the layer's own module,
+    so autocast dtypes match eager.
     """
     attn = layer.self_attn
     rows, seq, _ = hidden.shape
@@ -206,19 +299,57 @@ def decoder_block(layer, hidden, cos, sin, k_cache, v_cache, seqlens, causal: bo
     k = attn.k_proj(x).view(rows, seq, -1, attn.head_dim)
     v = attn.v_proj(x).view(rows, seq, -1, attn.head_dim)
     q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
-    dtype = k_cache.dtype
-    out = kvcache_attention(
-        q.to(dtype).contiguous(),
-        k_cache,
-        v_cache,
-        k.to(dtype).contiguous(),
-        v.to(dtype).contiguous(),
-        seqlens,
-        attn.scaling,
-        causal,
-    )
+    out = attention(q, k, v, attn.scaling)
     hidden = hidden + attn.o_proj(out.reshape(rows, seq, -1))
     return hidden + layer.mlp(layer.post_attention_layernorm(hidden))
+
+
+def cache_attention(k_cache, v_cache, seqlens, causal: bool, leftpad=None):
+    """``decoder_block``'s attention that appends to one cache layer and attends it.
+
+    Eager feeds attention keys/queries after RoPE (FP32 when the residual stream is
+    FP32, as in the expert) and autocast casts them to BF16; ``.to(cache dtype)`` is
+    the same cast.
+    """
+
+    def attention(q, k, v, scale):
+        dtype = k_cache.dtype
+        return kvcache_attention(
+            q.to(dtype).contiguous(),
+            k_cache,
+            v_cache,
+            k.to(dtype).contiguous(),
+            v.to(dtype).contiguous(),
+            seqlens,
+            scale,
+            causal,
+            leftpad,
+        )
+
+    return attention
+
+
+def window_attention(k_cache, v_cache, seqlens, leftpad, batch_idx):
+    """``decoder_block``'s attention over cache windows and the queries' own keys.
+
+    The cache is read, not written. Casts to the cache dtype as ``cache_attention`` does.
+    """
+
+    def attention(q, k, v, scale):
+        dtype = k_cache.dtype
+        return prefix_and_self_attention(
+            q.to(dtype).contiguous(),
+            k.to(dtype).contiguous(),
+            v.to(dtype).contiguous(),
+            k_cache,
+            v_cache,
+            seqlens,
+            leftpad,
+            batch_idx,
+            scale,
+        )
+
+    return attention
 
 
 def prefill_block(layer, hidden, cos, sin, k_cache, v_cache, kv_only: bool, fa3: bool):
@@ -258,7 +389,8 @@ class DecodeStep(torch.nn.Module):
     """One token per row through the VLM text model and LM head.
 
     Positions are ``cache length + rope delta``, as ``generate`` computes them
-    once the prompt is cached; ``seqlens`` advances in place.
+    once the prompt is cached (the delta counts cache columns, see
+    ``FlashKVCache.start``); ``seqlens`` advances in place.
     """
 
     def __init__(self, vlm: torch.nn.Module) -> None:
@@ -266,16 +398,15 @@ class DecodeStep(torch.nn.Module):
         self.text = vlm.model.language_model
         self.lm_head = vlm.lm_head
 
-    def forward(self, input_ids, rope_delta, seqlens, k_caches, v_caches):
+    def forward(self, input_ids, rope_delta, seqlens, leftpad, k_caches, v_caches):
         text = self.text
         hidden = text.embed_tokens(input_ids)
         rows = hidden.shape[0]
         positions = (seqlens.to(torch.long) + rope_delta).view(1, rows, 1).expand(3, rows, 1)
         cos, sin = text.rotary_emb(hidden, positions)
         for index, layer in enumerate(text.layers):
-            hidden = decoder_block(
-                layer, hidden, cos, sin, k_caches[index], v_caches[index], seqlens, True
-            )
+            attention = cache_attention(k_caches[index], v_caches[index], seqlens, True, leftpad)
+            hidden = decoder_block(layer, hidden, cos, sin, attention)
         logits = self.lm_head(text.norm(hidden))
         seqlens.add_(1)
         return logits
@@ -369,7 +500,7 @@ class GraphSampler:
             or not config.return_dict_in_generate
             or config.prefill_chunk_size is not None
             or (config.num_beams or 1) != 1
-            or input_ids.shape[0] != cache.rows
+            or input_ids.shape[0] != cache.active_rows
             or input_ids.shape[1] != cache.length + 1
         ):
             return None
@@ -445,7 +576,7 @@ class GraphSampler:
 
         def run() -> torch.Tensor:
             logits = compiled_step(
-                cache.input_ids, cache.rope_delta, cache.seqlens, cache.k, cache.v
+                cache.input_ids, cache.rope_delta, cache.seqlens, cache.leftpad, cache.k, cache.v
             )
             scores = logits[:, -1, :].to(dtype=torch.float32)
             for processor in processors:
@@ -473,14 +604,20 @@ class GraphSampler:
             return finished
 
         def reset(length: int, first_tokens: torch.Tensor) -> None:
+            # Rows past ``first_tokens`` are idle. They start finished, so they never hold
+            # generation open.
+            active = first_tokens.shape[0]
             cache.seqlens.fill_(length)
-            cache.input_ids.copy_(first_tokens)
+            cache.input_ids.zero_()
+            cache.input_ids[:active].copy_(first_tokens)
             step.zero_()
-            unfinished.fill_(1)
-            eos_found.zero_()
+            unfinished.zero_()
+            unfinished[:active] = 1
+            eos_found.fill_(True)
+            eos_found[:active] = False
             finished.zero_()
 
-        length, first = cache.length, cache.input_ids.clone()
+        length, first = cache.length, cache.input_ids[: cache.active_rows].clone()
         graph = self.decode.graphed(
             "decode_sample", plan.key[:2] + plan.key[3:4], run, (), lambda: reset(length, first)
         )
@@ -516,8 +653,9 @@ class GraphSampler:
                 streamer=streamer,
                 **model_kwargs,
             )
-        cache = plan.cache
-        cache.input_ids.copy_(input_ids[:, -1:])
+        cache, active = plan.cache, input_ids.shape[0]
+        # A graph build warms up on this call's tokens.
+        cache.input_ids[:active].copy_(input_ids[:, -1:])
         graph, tokens, reset = self._graph(plan)
         reset(cache.length, input_ids[:, -1:])
         max_new_tokens = plan.max_length - input_ids.shape[1]
@@ -529,7 +667,7 @@ class GraphSampler:
             if generated >= max_new_tokens or bool(finished):
                 break
         return GenerateDecoderOnlyOutput(
-            sequences=torch.cat([input_ids, tokens[:, :generated]], dim=1),
+            sequences=torch.cat([input_ids, tokens[:active, :generated]], dim=1),
             past_key_values=cache,
         )
 
@@ -546,6 +684,7 @@ class DecodeAccelerator:
         cuda_graphs: bool,
         warmup: int,
         kv_bucket: int,
+        max_rows: int | None,
         decode_mode: str,
         mode: str,
         graph_prefill: bool,
@@ -553,6 +692,7 @@ class DecodeAccelerator:
     ) -> None:
         self.model, self.vlm, self.stats = model, model.vlm, stats
         self.cuda_graphs, self.warmup, self.kv_bucket = cuda_graphs, warmup, kv_bucket
+        self.max_rows = max_rows
         text_config = self.vlm.config.text_config
         self.n_layers = text_config.num_hidden_layers
         self.n_kv_heads, self.head_dim = text_config.num_key_value_heads, text_config.head_dim
@@ -561,24 +701,34 @@ class DecodeAccelerator:
         self.step_graphs: dict[tuple, GraphedCall] = {}
         self.prefill_graphs: dict[tuple, GraphedCall] = {}
         self.compiled_step = maybe_compile(DecodeStep(self.vlm), compile, decode_mode)
-        self.compiled_prefill = maybe_compile(PrefillStep(self.vlm, prefill_fa3), compile, mode)
-        self.graph_prefill = graph_prefill
+        # The prefill graph covers one row. With ``max_rows``, every call prefills eagerly, so
+        # that a lone request after a batched warm-up needs no new graph.
+        self.graph_prefill = graph_prefill and max_rows is None
+        self.compiled_prefill = (
+            maybe_compile(PrefillStep(self.vlm, prefill_fa3), compile, mode)
+            if self.graph_prefill
+            else None
+        )
         self.sampler = GraphSampler(self)
         self.original_generate = model._generate_with_shared_prefill
         self.original_forward = self.vlm.forward
         self.installed_generate = self.generate_with_shared_prefill
         self.installed_forward = override_forward(self.original_forward, self.forward)
+        self.installed_rope_index = host_rope_index(self.vlm.model.get_rope_index)
         model._generate_with_shared_prefill = self.installed_generate
         self.vlm.forward = self.installed_forward
+        self.vlm.model.get_rope_index = self.installed_rope_index
 
     def remove(self) -> None:
         if (
             vars(self.model).get("_generate_with_shared_prefill") is not self.installed_generate
             or vars(self.vlm).get("forward") is not self.installed_forward
+            or vars(self.vlm.model).get("get_rope_index") is not self.installed_rope_index
         ):
             raise RuntimeError("Remove wrappers installed after the decode accelerator first")
         del self.model._generate_with_shared_prefill
         del self.vlm.forward
+        del self.vlm.model.get_rope_index
 
     def graphed(self, name, key, fn, args, restore=None) -> GraphedCall:
         device = self.model.device
@@ -595,8 +745,32 @@ class DecodeAccelerator:
         )
 
     def _cache(self, rows: int, max_len: int) -> FlashKVCache:
+        """The flash cache for ``rows`` x ``max_len`` (allocated once, reused by later calls).
+
+        With ``max_rows``, every call uses a cache of ``max_rows`` rows. After
+        ``AccelHandle.freeze``, a call uses the shortest existing cache of its row count
+        that holds it, because a new cache would need new graphs.
+        """
+        if self.max_rows is not None:
+            if rows > self.max_rows:
+                raise ValueError(
+                    f"A call decodes {rows} rows; acceleration has max_rows={self.max_rows}"
+                )
+            rows = self.max_rows
         key = (rows, max_len)
         cache = self.caches.get(key)
+        if cache is None and self.stats.frozen:
+            holding = [
+                candidate
+                for (n_rows, length), candidate in self.caches.items()
+                if n_rows == rows and length >= max_len
+            ]
+            if not holding:
+                raise RuntimeError(
+                    f"No flash cache of {rows} rows holds {max_len} tokens, and the graphs are "
+                    "frozen: run a call of this size before you freeze them"
+                )
+            return min(holding, key=lambda candidate: candidate.max_len)
         if cache is None:
             parameter = next(self.vlm.parameters())
             cache = FlashKVCache(
@@ -617,8 +791,9 @@ class DecodeAccelerator:
             return "decode_without_images"
         if tokenized_data.get("pixel_values_videos") is not None:
             return "decode_video"
-        if not bool(tokenized_data["attention_mask"].all()):
-            # Cached columns are attended unmasked: padding would be visible.
+        mask = tokenized_data["attention_mask"]
+        if not bool((mask[:, 1:] >= mask[:, :-1]).all()):
+            # The cache hides left padding only (``FlashKVCache.leftpad``).
             return "decode_padding"
         return None
 
@@ -645,8 +820,12 @@ class DecodeAccelerator:
         rows = input_ids.shape[0] * n_samples_total
         needed = input_ids.shape[1] + generation_config.max_new_tokens + self.n_expert_tokens
         cache = self._cache(rows, bucket(needed, self.kv_bucket))
-        if not (self.graph_prefill and self._graph_prefill(tokenized_data, cache, n_samples_total)):
-            self._eager_prefill(tokenized_data, cache, n_samples_total)
+        leftpad = (prompt_mask.shape[1] - prompt_mask.sum(dim=1)).to(torch.int32)
+        if not (
+            self.graph_prefill
+            and self._graph_prefill(tokenized_data, cache, n_samples_total, leftpad)
+        ):
+            self._eager_prefill(tokenized_data, cache, n_samples_total, leftpad)
         rope_deltas = self.vlm.model.rope_deltas.repeat_interleave(n_samples_total, dim=0)
         self.vlm.model.rope_deltas = rope_deltas
         outputs = self.vlm.generate(
@@ -661,8 +840,13 @@ class DecodeAccelerator:
         outputs.rope_deltas = rope_deltas
         return outputs
 
-    def _eager_prefill(self, tokenized_data, cache: FlashKVCache, n_samples_total: int) -> None:
-        """The original shared prefill, copied into the flash cache."""
+    def _eager_prefill(
+        self, tokenized_data, cache: FlashKVCache, n_samples_total: int, leftpad: torch.Tensor
+    ) -> None:
+        """The original shared prefill, copied into the flash cache.
+
+        ``leftpad`` (``[batch]``) counts each prompt's padding columns.
+        """
         input_ids = tokenized_data["input_ids"]
         vision_keys = ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
         prefill_inputs = {key: tokenized_data[key] for key in vision_keys if key in tokenized_data}
@@ -677,9 +861,14 @@ class DecodeAccelerator:
         rope_deltas = self.vlm.model.rope_deltas
         if rope_deltas is None:
             raise RuntimeError("The VLM did not produce multimodal rotary position offsets.")
-        cache.load(outputs.past_key_values, rope_deltas, n_samples_total)
+        # The decode step adds the deltas to cache columns, which include the padding.
+        # Transformers 5 measures the deltas against the valid tokens.
+        deltas = rope_deltas.reshape(-1) - leftpad.to(rope_deltas.dtype)
+        cache.load(outputs.past_key_values, deltas, n_samples_total, leftpad)
 
-    def _graph_prefill(self, tokenized_data, cache: FlashKVCache, n_samples_total: int) -> bool:
+    def _graph_prefill(
+        self, tokenized_data, cache: FlashKVCache, n_samples_total: int, leftpad: torch.Tensor
+    ) -> bool:
         """Prefill one image prompt into the flash cache as one graph replay.
 
         Embeddings, vision features and their scatter, and ``get_rope_index`` are
@@ -694,6 +883,7 @@ class DecodeAccelerator:
             or n_samples_total != 1
             or data.get("pixel_values") is None
             or data.get("mm_token_type_ids") is None
+            or bool(leftpad.any())
         ):
             self.stats.fallback("prefill_unsupported")
             return False
@@ -708,13 +898,13 @@ class DecodeAccelerator:
         )
         embeds = embeds.masked_scatter(image_mask, image_embeds)
         positions, rope_deltas = vlm_model.get_rope_index(
-            input_ids.cpu(),
-            data["mm_token_type_ids"][:, :-1].cpu(),
-            data["image_grid_thw"].cpu(),
+            input_ids,
+            data["mm_token_type_ids"][:, :-1],
+            data["image_grid_thw"],
             None,
-            attention_mask=data["attention_mask"][:, :-1].cpu(),
+            attention_mask=data["attention_mask"][:, :-1],
         )
-        vlm_model.rope_deltas = rope_deltas.to(embeds.device)
+        vlm_model.rope_deltas = rope_deltas
         n_prompt = input_ids.shape[1]
         padded = bucket(n_prompt, self.kv_bucket)
         key = (cache.max_len, padded, id(cache.k[0]), autocast_state(embeds.device.type))
@@ -731,10 +921,10 @@ class DecodeAccelerator:
         hidden_in, positions_in = graph.args[:2]
         hidden_in[:, :n_prompt].copy_(embeds)
         hidden_in[:, n_prompt:].zero_()
-        positions = positions.to(embeds.device)
         positions_in[:, :, :n_prompt].copy_(positions)
         positions_in[:, :, n_prompt:].copy_(positions[:, :, -1:])
         graph()
+        # No padding: the model's deltas already count cache columns (see _eager_prefill).
         cache.start(n_prompt, vlm_model.rope_deltas.reshape(-1))
         return True
 
@@ -747,7 +937,14 @@ class DecodeAccelerator:
             def restore() -> None:
                 cache.seqlens.fill_(length)
 
-            args = (cache.input_ids, cache.rope_delta, cache.seqlens, cache.k, cache.v)
+            args = (
+                cache.input_ids,
+                cache.rope_delta,
+                cache.seqlens,
+                cache.leftpad,
+                cache.k,
+                cache.v,
+            )
             graph = self.graphed("decode", key[:2], self.compiled_step, args, restore)
             self.step_graphs[key] = graph
         return graph
@@ -765,8 +962,8 @@ class DecodeAccelerator:
             or kwargs.get("pixel_values") is not None
         ):
             raise RuntimeError("The flash decode cache only supports single-token steps")
-        cache.input_ids.copy_(input_ids)
+        cache.input_ids[: input_ids.shape[0]].copy_(input_ids)
         cache.seqlens.fill_(cache.length)
-        logits = self._step_graph(cache)()
+        logits = self._step_graph(cache)()[: input_ids.shape[0]]
         cache.length += 1
         return CausalLMOutputWithPast(logits=logits, past_key_values=cache)

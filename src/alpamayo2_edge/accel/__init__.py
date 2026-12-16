@@ -4,8 +4,10 @@
 """Opt-in inference acceleration for Alpamayo 2 Edge.
 
 ``enable_acceleration`` installs ``torch.compile`` plus CUDA graphs on one loaded
-model: the prompt prefill, CoT decoding with a graphed sampler and the whole
-flow-matching loop. Nothing here changes the default inference path.
+model: the prompt prefill, CoT decoding with a graphed sampler and the flow-matching
+expert (one graph per call for ``sample_trajectories_from_data``'s Euler loop, one graph
+per velocity call for ``rollout.sample_rollout``). Nothing here changes the default
+inference path.
 """
 
 import warnings
@@ -53,15 +55,19 @@ class AccelConfig:
     everywhere. ``attention`` selects the prefill kernel: ``"auto"`` uses
     FlashAttention 3 on Hopper when it is installed, and PyTorch SDPA otherwise.
     Decode and expert attention always use FlashAttention 2 ``flash_attn_with_kvcache``.
-    Shapes are bucketed to ``kv_bucket`` tokens. ``warmup`` eager runs precede each
-    CUDA-graph capture. ``compile=False`` and ``cuda_graphs=False`` run the same code
-    eagerly, for debugging and CPU tests.
+    Shapes are bucketed to ``kv_bucket`` tokens. ``max_rows`` fixes the decode cache and
+    the decode graphs at that many rows (input rows x CoTs per row), and the per-step
+    expert graph at ``max_rows`` x trajectories per CoT. One set of graphs then serves
+    every batch size up to ``max_rows``. ``None`` sizes them per call. ``warmup`` eager
+    runs precede each CUDA-graph capture. ``compile=False`` and ``cuda_graphs=False`` run
+    the same code eagerly, for debugging and CPU tests.
     """
 
     mode: str = "tuned"
     attention: str = "auto"
     parts: tuple[str, ...] = PARTS
     kv_bucket: int = 256
+    max_rows: int | None = None
     warmup: int = 2
     compile: bool = True
     cuda_graphs: bool = True
@@ -76,6 +82,8 @@ class AccelConfig:
             raise ValueError(f"Unknown parts {sorted(unknown)}; choose from {PARTS}")
         if self.kv_bucket < 1 or self.warmup < 0:
             raise ValueError("kv_bucket must be positive and warmup nonnegative")
+        if self.max_rows is not None and self.max_rows < 1:
+            raise ValueError("max_rows must be positive")
         if self.cuda_graphs and self.warmup < 1:
             # Compilation and cuBLAS initialization cannot run inside a graph capture.
             raise ValueError("CUDA graphs need at least one warm-up run before capture")
@@ -117,6 +125,17 @@ class AccelHandle:
         ):
             self.model.sample_trajectories_from_data(inputs, **sample_kwargs)
 
+    def freeze(self) -> None:
+        """Refuse to build more graphs. A call that needs a new graph then raises.
+
+        Run representative calls first, at load time before other threads use the GPU:
+        ``warmup`` for ``sample_trajectories_from_data``, and ``rollout.sample_rollout``
+        with the server's own sampler for each ``num_samples`` it serves. Later calls then
+        only replay those graphs. A later call decodes in the shortest captured KV cache
+        that holds it, so include the longest prompt in the warm-up calls.
+        """
+        self.stats.frozen = True
+
     def remove(self) -> None:
         """Restore the original methods (wrappers installed later must be removed first)."""
         if self.model._alpamayo2_edge_accel is not self:
@@ -132,8 +151,9 @@ def enable_acceleration(model: torch.nn.Module, config: AccelConfig | None = Non
     """Install the selected accelerators on ``model`` (an ``Alpamayo2Edge`` instance).
 
     The first call for each new shape compiles and captures graphs inline (tens of
-    seconds); later calls replay them. Inputs outside the supported envelope run
-    the original eager code, counted in ``handle.describe()["fallbacks"]``. Without
+    seconds), or raises after ``handle.freeze()``; later calls replay them. Left-padded
+    batches and CoTs of different lengths run on the graphs. Inputs outside the supported
+    envelope run the original eager code, counted in ``handle.describe()["fallbacks"]``. Without
     FlashAttention 2, or without the decode part that the prefill and expert build
     on, the requested parts all stay eager: ``handle.skipped`` lists why, and a
     ``RuntimeWarning`` reports it.
@@ -183,6 +203,7 @@ def enable_acceleration(model: torch.nn.Module, config: AccelConfig | None = Non
                 model,
                 **common,
                 kv_bucket=config.kv_bucket,
+                max_rows=config.max_rows,
                 decode_mode=_DECODE_MODES[config.mode],
                 mode="default",
                 graph_prefill="prefill" in parts,

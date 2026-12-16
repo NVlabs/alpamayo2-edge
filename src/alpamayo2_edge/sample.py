@@ -55,11 +55,25 @@ def _validate_camera_inputs(
 ) -> None:
     """Check camera images and timestamps against the required frame counts."""
     num_images = sum(frame_counts.values())
-    for key in ("image_frames", "camera_indices", "absolute_timestamps"):
+    for key in ("camera_indices", "absolute_timestamps"):
         if not isinstance(data.get(key), torch.Tensor):
             raise TypeError(f"{key} must be a torch.Tensor")
-    images = data["image_frames"]
-    if (
+    images = data.get("image_frames")
+    if isinstance(images, (list, tuple)):
+        # Frames of different sizes, for example already resized to each camera's grid.
+        if len(images) != num_images or any(
+            not isinstance(frame, torch.Tensor)
+            or frame.dtype != torch.uint8
+            or frame.device.type != "cpu"
+            or frame.ndim != 4
+            or frame.shape[:2] != (1, 3)
+            or min(frame.shape[-2:]) <= 0
+            for frame in images
+        ):
+            raise ValueError(f"image_frames must be {num_images} CPU uint8 [1, 3, H, W] frames")
+    elif not isinstance(images, torch.Tensor):
+        raise TypeError("image_frames must be a torch.Tensor or a list of frames")
+    elif (
         images.dtype != torch.uint8
         or images.device.type != "cpu"
         or images.ndim != 5
@@ -98,7 +112,10 @@ def validate_vqa_sample(data: Mapping[str, Any]) -> None:
 
 
 def validate_sample(data: Mapping[str, Any], history_num_steps: int = 20) -> None:
-    """Check camera inputs, ego history, and navigation before driving inference."""
+    """Check camera inputs, ego history, and navigation before driving inference.
+
+    The navigation text can be empty; the prompt then has no navigation line.
+    """
     _validate_camera_inputs(data)
     for key, tail in (
         ("ego_history_xyz", (history_num_steps, 3)),
@@ -116,8 +133,6 @@ def validate_sample(data: Mapping[str, Any], history_num_steps: int = 20) -> Non
     nav = data.get("nav_text")
     if not isinstance(nav, (list, tuple)) or len(nav) != 1 or not isinstance(nav[0], str):
         raise ValueError("nav_text must be a one-element list containing the navigation text")
-    if not nav[0].strip():
-        raise ValueError("nav_text must contain nonempty navigation text")
 
 
 def canonical_frame_order(camera_indices: torch.Tensor, timestamps: torch.Tensor) -> torch.Tensor:
@@ -152,8 +167,14 @@ def _sort_camera_inputs(
 ) -> dict[str, Any]:
     result = dict(data)
     order = canonical_frame_order(data["camera_indices"], data["absolute_timestamps"])
-    for key in ("image_frames", "camera_indices", "absolute_timestamps"):
+    for key in ("camera_indices", "absolute_timestamps"):
         result[key] = data[key][order]
+    images = data["image_frames"]
+    result["image_frames"] = (
+        [images[index] for index in order.tolist()]
+        if isinstance(images, (list, tuple))
+        else images[order]
+    )
     result["camera_pixel_bounds"] = {
         **pixel_bounds,
         **normalize_camera_pixel_bounds(data.get("camera_pixel_bounds", {})),
