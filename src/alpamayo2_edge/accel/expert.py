@@ -25,7 +25,9 @@ from alpamayo2_edge.accel.decode import FlashKVCache, decoder_block
 from alpamayo2_edge.accel.graphs import AccelStats, GraphedCall, autocast_state, maybe_compile
 from alpamayo2_edge.diffusion.flow_matching import FlowMatching
 
-_LOOP_KWARGS = frozenset({"inference_step", "generator", "temperature", "int_method"})
+_LOOP_KWARGS = frozenset(
+    {"inference_step", "generator", "temperature", "int_method",
+     "initial_state", "t_start"})
 
 
 class ExpertStep(torch.nn.Module):
@@ -112,6 +114,7 @@ class ExpertAccelerator:
         diffusion_kwargs: dict[str, Any] | None,
     ) -> torch.Tensor:
         """``Alpamayo2Edge._sample_actions`` with the whole Euler loop graphed."""
+        self.last_action = None  # stale state must never warm the next call
         reason = self._unsupported(cache, attention_mask, diffusion_kwargs)
         kwargs = diffusion_kwargs or {}
         if reason == "expert_mask":
@@ -132,6 +135,13 @@ class ExpertAccelerator:
         dims = tuple(self.expert.diffusion.x_dims)
         noise = torch.randn(expert_batch, *dims, device=device, generator=kwargs.get("generator"))
         noise = noise * kwargs.get("temperature", 1.0)
+        # Warm start: previous frame's action blended at t_start matches the flow
+        # path x(t) = t*action + (1-t)*noise, so denoising can begin there with
+        # fewer Euler steps (bench/action_cache.json: 1 step @0.75, minADE better).
+        initial = kwargs.get("initial_state")
+        if initial is not None:
+            t_start = float(kwargs.get("t_start", 0.0))
+            noise = t_start * initial.to(noise.dtype) + (1.0 - t_start) * noise
         graph, cos, sin = self._graph(
             cache, prefix_length, position_ids, expert_batch, device, kwargs, noise
         )
@@ -140,13 +150,16 @@ class ExpertAccelerator:
         cos_in.copy_(cos)
         sin_in.copy_(sin)
         seqlens.fill_(prefix_length)
-        return graph().clone()
+        out = graph().clone()
+        self.last_action = out.detach().clone()
+        return out
 
     def _graph(self, cache, prefix_length, position_ids, expert_batch, device, kwargs, noise):
         """The graph for this call's shapes (built on first use) and its rotary tables."""
         diffusion = self.expert.diffusion
         dims = tuple(diffusion.x_dims)
         steps = kwargs.get("inference_step") or diffusion.num_inference_steps
+        t_start = float(kwargs.get("t_start", 0.0))
         if noise is None:
             noise = torch.zeros(expert_batch, *dims, device=device)
         autocast = autocast_state(noise.device.type)
@@ -155,17 +168,18 @@ class ExpertAccelerator:
             self.embed_dtypes[autocast] = self.expert.action_in_proj(noise[:1], probe_t).dtype
         probe = torch.empty(0, dtype=self.embed_dtypes[autocast], device=device)
         cos, sin = self.text.rotary_emb(probe, position_ids)
-        key = (expert_batch, dims, cache.max_len, id(cache.k[0]), steps, autocast)
+        key = (expert_batch, dims, cache.max_len, id(cache.k[0]), steps, autocast, t_start)
         graph = self.graphs.get(key)
         if graph is None:
-            graph = self._build(key, noise, cos, sin, cache, prefix_length, steps)
+            graph = self._build(key, noise, cos, sin, cache, prefix_length, steps, t_start)
             self.graphs[key] = graph
         return graph, cos, sin
 
-    def _build(self, key, noise, cos, sin, cache, prefix_length, steps) -> GraphedCall:
+    def _build(self, key, noise, cos, sin, cache, prefix_length, steps,
+               t_start=0.0) -> GraphedCall:
         rows, dims = key[0], key[1]
         n_dims = len(dims)
-        timesteps = torch.linspace(0.0, 1.0, steps + 1, device=noise.device)
+        timesteps = torch.linspace(t_start, 1.0, steps + 1, device=noise.device)
         expert, compiled_step = self.expert, self.compiled_step
 
         def loop(x, cos, sin, seqlens, k_caches, v_caches):

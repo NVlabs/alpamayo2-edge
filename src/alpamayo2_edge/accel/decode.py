@@ -15,6 +15,8 @@ host read of the "all rows finished" flag, as in ``GenerationMixin._sample``.
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
+import os
+
 import torch
 import torch.nn.functional as F
 from transformers.cache_utils import Cache, CacheLayerMixin
@@ -43,6 +45,8 @@ from alpamayo2_edge.models.alpamayo2_edge import (
     MaskTokenIdsLogitsProcessor,
 )
 from alpamayo2_edge.models.expert_utils import StopAfterEOS
+
+
 
 
 class _FlashLayer(CacheLayerMixin):
@@ -322,6 +326,19 @@ class MaskColumns:
         return scores.index_fill_(1, self.index, float("-inf"))
 
 
+class ForceFirstToken:
+    """Force the first generated token; graph-sampler supported.
+
+    The stock ``LogitsProcessor`` form cannot be captured (it matches on
+    ``input_ids.shape[1]``, which is 1 inside the decode loop), so the sampler
+    applies it as ``step == 0`` instead. ``prompt_len`` must equal the request's
+    prompt length; the plan key carries it so per-prompt graphs stay distinct.
+    """
+
+    def __init__(self, token_id: int, prompt_len: int) -> None:
+        self.token_id, self.prompt_len = int(token_id), int(prompt_len)
+
+
 class _SamplerPlan(NamedTuple):
     cache: FlashKVCache
     processors: list[Callable[[], Any]]
@@ -331,6 +348,7 @@ class _SamplerPlan(NamedTuple):
     has_eos: bool
     pad: torch.Tensor | None
     do_sample: bool
+    first_token: tuple[int, int] | None
     key: tuple
 
 
@@ -374,8 +392,14 @@ class GraphSampler:
         ):
             return None
         processors, key = [], []
+        first_token = None
         for processor in logits_processor:
             kind = type(processor)
+            if kind is ForceFirstToken:
+                # Applied as step == 0 inside the graph (see ForceFirstToken).
+                first_token = (processor.token_id, processor.prompt_len)
+                key.append(("ForceFirstToken", processor.token_id, processor.prompt_len))
+                continue
             if kind in _PLAIN_PROCESSORS:
                 processors.append(lambda processor=processor: processor)
             elif kind is MaskTokenIdsLogitsProcessor:
@@ -415,6 +439,8 @@ class GraphSampler:
             None if pad is None else int(pad),
             autocast_state(input_ids.device.type),
         )
+        if first_token is not None and first_token[1] != input_ids.shape[1]:
+            return None
         return _SamplerPlan(
             cache,
             processors,
@@ -424,6 +450,7 @@ class GraphSampler:
             has_eos,
             pad,
             bool(config.do_sample),
+            first_token,
             key,
         )
 
@@ -442,6 +469,7 @@ class GraphSampler:
         compiled_step = self.decode.compiled_step
         stop_after, eos_ids, has_eos, pad = plan.stop_after, plan.eos_ids, plan.has_eos, plan.pad
         do_sample = plan.do_sample
+        first_token = plan.first_token
 
         def run() -> torch.Tensor:
             logits = compiled_step(
@@ -455,6 +483,12 @@ class GraphSampler:
                 next_tokens = torch.multinomial(probs, num_samples=1).squeeze(1)
             else:
                 next_tokens = torch.argmax(scores, dim=-1)
+            if first_token is not None:
+                next_tokens = torch.where(
+                    step == 0,
+                    torch.full_like(next_tokens, first_token[0]),
+                    next_tokens,
+                )
             if has_eos:
                 next_tokens = next_tokens * unfinished + pad * (1 - unfinished)
             tokens.index_copy_(1, step, next_tokens[:, None])
@@ -638,6 +672,43 @@ class DecodeAccelerator:
             return self.original_generate(
                 tokenized_data, generation_config, n_samples_total, **generate_kwargs
             )
+        if os.environ.get("ALPAMAYO_COC_SC") == "1":
+            # COC short-circuit v2 (single-replay elimination): the anchor becomes
+            # a prompt token, so the prefill caches prompt+anchor and decode is
+            # skipped entirely. The 2-replay path's final cache is prompt + anchor
+            # (StopAfterEOS forwards the anchor one step to cache it); appending
+            # [anchor, pad] to the prompt reproduces that cache exactly, along
+            # with rope positions, find_eos_offset (anchor at generated index 0)
+            # and the expert attention layout. The pad tail only satisfies the
+            # offset search; replace_padding_after_eos would overwrite it anyway.
+            anchor = int(self.model.config.traj_ids["future_start"])
+            pad = int(generation_config.pad_token_id)
+            base_ids = tokenized_data["input_ids"]
+            tail = torch.full((base_ids.shape[0], 2), pad, dtype=torch.long, device=base_ids.device)
+            tail[:, 0] = anchor
+            tokenized_data = dict(tokenized_data)
+            tokenized_data["input_ids"] = torch.cat([base_ids, tail], dim=1)
+            tokenized_data["attention_mask"] = torch.cat(
+                [tokenized_data["attention_mask"], tail.new_ones(tail.shape)], dim=1)
+            if tokenized_data.get("mm_token_type_ids") is not None:
+                tokenized_data["mm_token_type_ids"] = torch.cat(
+                    [tokenized_data["mm_token_type_ids"], torch.zeros_like(tail)], dim=1)
+            input_ids = tokenized_data["input_ids"]
+            prompt_mask = tokenized_data["attention_mask"]
+            rows = input_ids.shape[0] * n_samples_total
+            needed = input_ids.shape[1] + self.n_expert_tokens
+            cache = self._cache(rows, bucket(needed, self.kv_bucket))
+            if not (self.graph_prefill and self._graph_prefill(tokenized_data, cache, n_samples_total)):
+                self._eager_prefill(tokenized_data, cache, n_samples_total)
+            rope_deltas = self.vlm.model.rope_deltas.repeat_interleave(n_samples_total, dim=0)
+            self.vlm.model.rope_deltas = rope_deltas
+            cache.frozen = True
+            out = GenerateDecoderOnlyOutput(
+                sequences=input_ids.repeat_interleave(n_samples_total, dim=0),
+                past_key_values=cache,
+            )
+            out.rope_deltas = rope_deltas
+            return out
         generation_config.num_return_sequences = 1
         generation_config.output_logits = False
         input_ids = tokenized_data["input_ids"]
